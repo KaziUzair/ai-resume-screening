@@ -2,7 +2,7 @@
 Excel shortlist report.
 
 Builds a styled .xlsx workbook with a summary sheet, the ranked
-shortlist and a skill-gap sheet.
+shortlist, a skill-gap sheet, and an interview questions sheet.
 """
 
 import io
@@ -11,6 +11,8 @@ from datetime import datetime
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+from modules.interview_prep import generate_interview_questions
 
 INK = "0B1220"
 ACCENT = "4F46E5"
@@ -144,6 +146,34 @@ def build_excel_report(job, results, threshold=60):
             cell.font = Font(size=10)
     _widths(gaps_sheet, [48, 22])
     gaps_sheet.freeze_panes = "A2"
+
+    q_sheet = workbook.create_sheet("Interview Questions")
+    q_sheet.append(["Rank", "Candidate", "Focus Area", "Topic", "Suggested Interview Question"])
+    _style_header(q_sheet)
+
+    for rank, candidate in enumerate(results, start=1):
+        cand_name = candidate.get("name") or candidate.get("filename") or "Candidate"
+        questions = candidate.get("interview_questions") or generate_interview_questions(
+            candidate, job_title=job.get("title") or ""
+        )
+        for item in questions:
+            q_sheet.append([
+                rank,
+                cand_name,
+                item.get("type") or "",
+                item.get("topic") or "",
+                item.get("question") or "",
+            ])
+            row_idx = q_sheet.max_row
+            for cell in q_sheet[row_idx]:
+                cell.border = BORDER
+                cell.font = Font(size=10)
+                cell.alignment = Alignment(vertical="top", wrap_text=cell.column == 5)
+                if rank % 2 == 0:
+                    cell.fill = PatternFill("solid", fgColor=ZEBRA)
+
+    q_sheet.freeze_panes = "A2"
+    _widths(q_sheet, [6, 24, 22, 20, 75])
 
     buffer = io.BytesIO()
     workbook.save(buffer)

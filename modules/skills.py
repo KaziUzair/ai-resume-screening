@@ -4,7 +4,6 @@ TalentIQ skill extraction.
 Detects technical and soft skills inside resume or job-description text
 using a curated taxonomy and normalised alias matching.
 """
-
 import re
 
 # category -> {canonical skill name: [aliases]}

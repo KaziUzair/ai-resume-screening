@@ -1,0 +1,4302 @@
+﻿=== D:\TalentIQ\api\app.py ===
+"""
+TalentIQ Flask REST API.
+
+Exposes the existing screening engine (parsing, NLP skills, job matching,
+ranking) and the MySQL repository over HTTP.
+
+Run:
+    python -m api.app
+or:
+    flask --app api.app run --port 5000
+"""
+
+import re
+import uuid
+from pathlib import Path
+
+from flask import Flask, jsonify, request
+
+from config import (
+    ALLOWED_EXTENSIONS,
+    API_HOST,
+    API_PORT,
+    DB_CONFIG,
+    MAX_FILE_SIZE_MB,
+    SHORTLIST_THRESHOLD,
+    UPLOAD_FOLDER,
+)
+from database import repository as repo
+from modules.job_matcher import JobProfile
+from modules.screening import screen_resumes
+from modules.skills import extract_skills
+from modules.talent_search import search_candidates
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE_MB * 1024 * 1024 * 5
+app.config["JSON_SORT_KEYS"] = False
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def error(message, status=400, **extra):
+    payload = {"error": message}
+    payload.update(extra)
+    return jsonify(payload), status
+
+
+def payload():
+    return request.get_json(silent=True) or request.form
+
+
+def parse_float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def public(row):
+    """Drop bulky resume text from list responses."""
+    row = dict(row)
+    row.pop("resume_text", None)
+    return row
+
+
+def save_upload(storage):
+    filename = storage.filename or ""
+    extension = Path(filename).suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
+        raise ValueError("Unsupported format. Upload a PDF or DOCX file.")
+
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(filename).stem)[:60] or "resume"
+    target = UPLOAD_FOLDER / f"{stem}_{uuid.uuid4().hex[:8]}{extension}"
+    UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
+    storage.save(target)
+
+    size = target.stat().st_size
+    if size == 0:
+        target.unlink(missing_ok=True)
+        raise ValueError("The uploaded file is empty.")
+    if size > MAX_FILE_SIZE_MB * 1024 * 1024:
+        target.unlink(missing_ok=True)
+        raise ValueError(f"File exceeds the {MAX_FILE_SIZE_MB} MB limit.")
+
+    return target
+
+
+def filter_rankings(rows):
+    min_score = parse_float(request.args.get("min_score"), 0.0) or 0.0
+    shortlisted = request.args.get("shortlisted")
+
+    filtered = [row for row in rows if float(row["match_score"]) >= min_score]
+    if shortlisted is not None:
+        flag = parse_bool(shortlisted)
+        filtered = [row for row in filtered if bool(row["shortlisted"]) == flag]
+
+    return filtered
+
+
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
+
+@app.errorhandler(404)
+def handle_not_found(_):
+    return jsonify({"error": "Resource not found"}), 404
+
+
+@app.errorhandler(405)
+def handle_method_not_allowed(_):
+    return jsonify({"error": "Method not allowed"}), 405
+
+
+@app.errorhandler(413)
+def handle_too_large(_):
+    return jsonify({
+        "error": f"Upload exceeds the {MAX_FILE_SIZE_MB * 5} MB request limit."
+    }), 413
+
+
+# --------------------------------------------------------------------------
+# API index + health
+# --------------------------------------------------------------------------
+
+@app.get("/")
+def index():
+    return jsonify({
+        "name": "TalentIQ API",
+        "version": "1.0.0",
+        "endpoints": [
+            "GET    /api/health",
+            "GET    /api/jobs",
+            "POST   /api/jobs",
+            "GET    /api/jobs/<job_id>",
+            "DELETE /api/jobs/<job_id>",
+            "POST   /api/screen",
+            "GET    /api/jobs/<job_id>/rankings",
+            "GET    /api/rankings",
+            "PATCH  /api/screenings/<screening_id>/shortlist",
+            "GET    /api/candidates/<candidate_id>",
+            "GET    /api/search?q=<query>",
+        ],
+    })
+
+
+@app.get("/api/health")
+def health():
+    ok, message = repo.initialise_database()
+    body = {
+        "status": "ok" if ok else "degraded",
+        "database": DB_CONFIG.get("database"),
+        "message": message,
+    }
+    if ok:
+        body["stats"] = repo.dashboard_stats()
+    return jsonify(body), (200 if ok else 503)
+
+
+# --------------------------------------------------------------------------
+# Jobs
+# --------------------------------------------------------------------------
+
+@app.get("/api/jobs")
+def list_jobs():
+    jobs = repo.list_jobs()
+    return jsonify({"count": len(jobs), "jobs": jobs})
+
+
+@app.post("/api/jobs")
+def create_job():
+    data = payload()
+    title = str(data.get("title") or "").strip()
+    description = str(data.get("description") or "").strip()
+
+    if not title or not description:
+        return error("'title' and 'description' are required.", 400)
+
+    skills_value = data.get("required_skills") or data.get("skills") or ""
+    if isinstance(skills_value, (list, tuple)):
+        skills_value = ", ".join(str(skill) for skill in skills_value)
+    if not str(skills_value).strip():
+        skills_value = ", ".join(extract_skills(description)["technical"][:15])
+
+    experience = parse_float(data.get("min_experience"), 0.0) or 0.0
+    if experience < 0:
+        return error("'min_experience' cannot be negative.", 400)
+
+    job_id = repo.add_job(
+        title=title,
+        company=str(data.get("company") or "").strip(),
+        description=description,
+        required_skills=str(skills_value),
+        min_experience=experience,
+        education=str(data.get("education") or "").strip(),
+    )
+
+    if not job_id:
+        return error("Could not save the job. Check the MySQL connection.", 503)
+
+    return jsonify({"job": repo.get_job(job_id)}), 201
+
+
+@app.get("/api/jobs/<job_id>")
+def get_job(job_id):
+    job = repo.get_job(job_id)
+    if not job:
+        return error("Job not found.", 404)
+    return jsonify({"job": job})
+
+
+@app.delete("/api/jobs/<job_id>")
+def delete_job(job_id):
+    if not repo.get_job(job_id):
+        return error("Job not found.", 404)
+    if not repo.delete_job(job_id):
+        return error("Could not delete the job.", 503)
+    return jsonify({"deleted": job_id})
+
+
+# --------------------------------------------------------------------------
+# Screening + rankings
+# --------------------------------------------------------------------------
+
+@app.post("/api/screen")
+def screen():
+    data = payload()
+    job_id = data.get("job_id") or request.args.get("job_id")
+
+    if not job_id:
+        return error("'job_id' is required.", 400)
+
+    job = repo.get_job(job_id)
+    if not job:
+        return error("Job not found.", 404)
+
+    files = request.files.getlist("files") or request.files.getlist("file")
+    files = [upload for upload in files if upload and upload.filename]
+
+    if not files:
+        return error("No resumes uploaded. Use multipart field 'files'.", 400)
+
+    threshold = parse_float(data.get("threshold"), SHORTLIST_THRESHOLD)
+    if threshold is None:
+        threshold = SHORTLIST_THRESHOLD
+    threshold = max(0.0, min(100.0, threshold))
+
+    classify = parse_bool(data.get("classify"), True)
+    profile = JobProfile.from_row(job)
+
+    paths, errors = [], []
+    for upload in files:
+        try:
+            paths.append(save_upload(upload))
+        except ValueError as exc:
+            errors.append({"filename": upload.filename, "error": str(exc)})
+
+    if not paths:
+        return error("No valid resume files were uploaded.", 400, errors=errors)
+
+    results, screen_errors = screen_resumes(
+        paths, profile, shortlist_threshold=threshold, classify=classify
+    )
+    errors.extend(screen_errors)
+
+    saved = 0
+    for result in results:
+        screening_id = repo.save_screening_result(job_id, result)
+        result["screening_id"] = screening_id
+        if screening_id:
+            saved += 1
+        result.pop("resume_text", None)
+
+    return jsonify({
+        "job": job,
+        "threshold": threshold,
+        "count": len(results),
+        "shortlisted": sum(1 for item in results if item["shortlisted"]),
+        "saved": saved,
+        "results": results,
+        "errors": errors,
+    })
+
+
+@app.get("/api/jobs/<job_id>/rankings")
+def job_rankings(job_id):
+    job = repo.get_job(job_id)
+    if not job:
+        return error("Job not found.", 404)
+
+    rows = filter_rankings(repo.get_rankings(job_id))
+
+    return jsonify({
+        "job": job,
+        "count": len(rows),
+        "shortlisted": sum(1 for row in rows if row["shortlisted"]),
+        "rankings": [public(row) for row in rows],
+    })
+
+
+@app.get("/api/rankings")
+def all_rankings():
+    job_id = request.args.get("job_id")
+    rows = repo.get_rankings(job_id) if job_id else repo.get_all_rankings()
+    rows = filter_rankings(rows)
+
+    return jsonify({
+        "count": len(rows),
+        "shortlisted": sum(1 for row in rows if row["shortlisted"]),
+        "rankings": [public(row) for row in rows],
+    })
+
+
+@app.patch("/api/screenings/<int:screening_id>/shortlist")
+def update_shortlist(screening_id):
+    data = request.get_json(silent=True) or request.form
+
+    if "shortlisted" not in data:
+        return error("Field 'shortlisted' is required.", 400)
+
+    value = data.get("shortlisted")
+    if isinstance(value, bool):
+        shortlisted = value
+    elif isinstance(value, int) and value in (0, 1):
+        shortlisted = bool(value)
+    elif isinstance(value, str) and value.strip().lower() in {
+        "true", "false", "1", "0", "yes", "no"
+    }:
+        shortlisted = value.strip().lower() in {"true", "1", "yes"}
+    else:
+        return error("'shortlisted' must be a boolean.", 400)
+    if not repo.set_shortlisted(screening_id, shortlisted):
+        return error("Screening not found.", 404)
+
+    return jsonify({"screening_id": screening_id, "shortlisted": shortlisted})
+
+
+@app.get("/api/candidates/<candidate_id>")
+def get_candidate(candidate_id):
+    candidate = repo.get_candidate(candidate_id)
+    if not candidate:
+        return error("Candidate not found.", 404)
+    return jsonify({"candidate": candidate})
+
+
+@app.get("/api/search")
+def search_talent_pool():
+    query = (request.args.get("q") or "").strip()
+    if not query:
+        return error("Query parameter 'q' is required.", 400)
+
+    limit = request.args.get("limit", default=20, type=int) or 20
+    min_score = parse_float(request.args.get("min_score"), 0.0) or 0.0
+
+    results = search_candidates(
+        query,
+        repo.list_candidates(500),
+        limit=max(1, min(limit, 50)),
+        min_score=min_score,
+    )
+
+    return jsonify({
+        "query": query,
+        "count": len(results),
+        "results": [public(item) for item in results],
+    })
+
+
+if __name__ == "__main__":
+    import os
+
+    app.run(
+        host=API_HOST,
+        port=API_PORT,
+        debug=os.getenv("API_DEBUG", "0") == "1",
+    )
+=== D:\TalentIQ\api\__init__.py ===
+"""TalentIQ REST API package."""
+=== D:\TalentIQ\database\db.py ===
+
+import mysql.connector
+from mysql.connector import Error
+from config import DB_CONFIG
+
+
+def get_connection():
+    try:
+        connection = mysql.connector.connect(**DB_CONFIG)
+
+        if connection.is_connected():
+            return connection
+
+    except Error as error:
+        print(f"MySQL connection error: {error}")
+
+    return None
+
+
+def check_database():
+    connection = get_connection()
+
+    if connection:
+        connection.close()
+        return True
+
+    return False
+=== D:\TalentIQ\database\repository.py ===
+"""
+TalentIQ MySQL repository.
+
+Creates the database / tables on first use and stores jobs,
+candidates and screening results in the existing talentiq_db
+structure (UUID primary keys, JSON skill columns).
+"""
+
+import json
+import re
+import uuid
+
+import mysql.connector
+from mysql.connector import Error
+
+from config import BASE_DIR, DB_CONFIG, SHORTLIST_THRESHOLD
+
+SCHEMA_PATH = BASE_DIR / "database" / "schema.sql"
+
+# Columns added to jobs so matching has structured requirements.
+JOB_REQUIREMENT_COLUMNS = {
+    "company": "VARCHAR(200) DEFAULT ''",
+    "min_experience": "DECIMAL(4,1) DEFAULT 0",
+    "education": "VARCHAR(200) DEFAULT ''",
+}
+
+
+def _connect(include_database=True):
+    config = dict(DB_CONFIG)
+    if not include_database:
+        config.pop("database", None)
+
+    return mysql.connector.connect(**config)
+
+
+def _schema_statements():
+    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    lines = [
+        line for line in sql.splitlines() if not line.strip().startswith("--")
+    ]
+    return [stmt.strip() for stmt in "\n".join(lines).split(";") if stmt.strip()]
+
+
+def _ensure_job_columns(cursor):
+    """Add missing requirement columns to jobs tables from earlier versions."""
+    cursor.execute(
+        """
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = 'jobs'
+        """,
+        (DB_CONFIG["database"],),
+    )
+    existing = {row[0].lower() for row in cursor.fetchall()}
+
+    for column, definition in JOB_REQUIREMENT_COLUMNS.items():
+        if column not in existing:
+            cursor.execute(f"ALTER TABLE jobs ADD COLUMN `{column}` {definition}")
+
+
+def initialise_database():
+    """Create the database / tables if needed. Returns (ok, message)."""
+    try:
+        with _connect(include_database=False) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"CREATE DATABASE IF NOT EXISTS `{DB_CONFIG['database']}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+
+        with _connect() as connection:
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                for statement in _schema_statements():
+                    cursor.execute(statement)
+                _ensure_job_columns(cursor)
+
+        return True, f"Connected to MySQL database '{DB_CONFIG['database']}'."
+
+    except Error as error:
+        return False, f"MySQL unavailable: {error}"
+
+
+def _rows(query, params=()):
+    try:
+        with _connect() as connection:
+            with connection.cursor(dictionary=True) as cursor:
+                cursor.execute(query, params)
+                return cursor.fetchall()
+    except Error as error:
+        print(f"TalentIQ DB read error: {error}")
+        return []
+
+
+def _write(query, params=()):
+    try:
+        with _connect() as connection:
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                cursor.execute(query, params)
+                return cursor.lastrowid or (True if cursor.rowcount else False)
+    except Error as error:
+        print(f"TalentIQ DB write error: {error}")
+        return None
+
+
+def _json_list(value):
+    """Normalise a JSON / comma separated / list value into a list."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", errors="ignore")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                return _json_list(json.loads(text))
+            except (ValueError, TypeError):
+                pass
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return []
+
+
+def _clean_job(row):
+    row = dict(row)
+    row["min_experience"] = float(row.get("min_experience") or 0)
+    row["company"] = row.get("company") or ""
+    row["education"] = row.get("education") or ""
+    row["required_skills"] = _json_list(row.get("required_skills"))
+    if row.get("created_at") is not None:
+        row["created_at"] = row["created_at"].strftime("%Y-%m-%d %H:%M")
+    return row
+
+
+def _clean_candidate(row):
+    row = dict(row)
+    row.setdefault("filename", row.get("resume_filename"))
+    row.setdefault("predicted_category", row.get("job_category"))
+    row.setdefault("experience_years", row.get("experience"))
+
+    row["match_score"] = float(row.get("match_score") or 0)
+    row["shortlisted"] = bool(row.get("shortlisted"))
+    row["experience_years"] = (
+        float(row["experience_years"])
+        if row.get("experience_years") is not None
+        else None
+    )
+    for key in ("skill_score", "keyword_score", "experience_score", "education_score"):
+        if row.get(key) is not None:
+            row[key] = float(row[key])
+
+    row["matched_skills"] = _json_list(row.get("matched_skills"))
+    row["missing_skills"] = _json_list(row.get("missing_skills"))
+    row["technical_skills"] = _json_list(row.get("technical_skills"))
+    row["soft_skills"] = _json_list(row.get("soft_skills"))
+    row["education"] = _json_list(row.get("education"))
+
+    breakdown = row.get("breakdown")
+    if isinstance(breakdown, (str, bytes)):
+        try:
+            row["breakdown"] = json.loads(breakdown)
+        except (ValueError, TypeError):
+            row["breakdown"] = {}
+    elif not isinstance(breakdown, dict):
+        row["breakdown"] = {}
+
+    if row.get("created_at") is not None:
+        row["created_at"] = row["created_at"].strftime("%Y-%m-%d %H:%M")
+
+    return row
+
+
+def _job_id_for(title):
+    slug = re.sub(r"[^a-z0-9]+", "_", (title or "job").lower()).strip("_")[:60]
+    return f"{slug or 'job'}_{uuid.uuid4().hex[:6]}"
+
+
+# --------------------------------------------------------------------------
+# Jobs
+# --------------------------------------------------------------------------
+
+def add_job(title, description, required_skills="", company="", min_experience=0,
+            education=""):
+    skills = _json_list(required_skills)
+    job_id = _job_id_for(title)
+
+    try:
+        with _connect() as connection:
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO jobs (job_id, title, company, description,
+                                      required_skills, min_experience, education)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        job_id,
+                        title,
+                        company or "",
+                        description,
+                        json.dumps(skills),
+                        float(min_experience or 0),
+                        education or "",
+                    ),
+                )
+                return job_id
+    except Error as error:
+        print(f"TalentIQ DB write error: {error}")
+        return None
+
+
+def list_jobs():
+    return [_clean_job(row) for row in _rows(
+        "SELECT * FROM jobs ORDER BY created_at DESC, title"
+    )]
+
+
+def get_job(job_id):
+    rows = _rows("SELECT * FROM jobs WHERE job_id = %s", (job_id,))
+    return _clean_job(rows[0]) if rows else None
+
+
+def delete_job(job_id):
+    """Delete a job profile; its screenings are removed by the foreign key."""
+    return _write("DELETE FROM jobs WHERE job_id = %s", (job_id,))
+
+
+# --------------------------------------------------------------------------
+# Candidates + screenings
+# --------------------------------------------------------------------------
+
+def save_screening_result(job_id, result):
+    """Store a screened candidate and their score for the given job."""
+    email = (result.get("email") or "").strip()
+    filename = result.get("filename") or ""
+
+    existing = _rows(
+        """
+        SELECT candidate_id FROM candidates
+        WHERE (%s <> '' AND email = %s) OR (%s <> '' AND resume_filename = %s)
+        ORDER BY created_at LIMIT 1
+        """,
+        (email, email, filename, filename),
+    )
+
+    experience = (
+        float(result["experience_years"])
+        if result.get("experience_years") is not None
+        else 0.0
+    )
+    technical = json.dumps(result.get("technical_skills") or [])
+    soft = json.dumps(result.get("soft_skills") or [])
+    education = json.dumps(result.get("education") or [])
+    category = result.get("predicted_category")
+
+    try:
+        with _connect() as connection:
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                if existing:
+                    candidate_id = existing[0]["candidate_id"]
+                    cursor.execute(
+                        """
+                        UPDATE candidates SET name = %s, email = %s, phone = %s,
+                            education = %s, experience = %s, technical_skills = %s,
+                            soft_skills = %s, job_category = %s,
+                            classification_status = %s, resume_filename = %s,
+                            resume_path = %s, resume_text = %s
+                        WHERE candidate_id = %s
+                        """,
+                        (
+                            result.get("name"), email, result.get("phone"),
+                            education, experience, technical, soft, category,
+                            "classified" if category else "unclassified",
+                            filename, filename, result.get("resume_text") or "",
+                            candidate_id,
+                        ),
+                    )
+                else:
+                    candidate_id = str(uuid.uuid4())
+                    cursor.execute(
+                        """
+                        INSERT INTO candidates (candidate_id, name, email, phone,
+                            education, experience, technical_skills, soft_skills,
+                            job_category, classification_status, resume_filename,
+                            resume_path, resume_text)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            candidate_id, result.get("name"), email,
+                            result.get("phone"), education, experience, technical,
+                            soft, category,
+                            "classified" if category else "unclassified",
+                            filename, filename, result.get("resume_text") or "",
+                        ),
+                    )
+
+                components = result.get("component_scores") or {}
+                score_values = (
+                    float(result.get("match_score") or 0),
+                    components.get("skills"),
+                    components.get("keywords"),
+                    components.get("experience"),
+                    components.get("education"),
+                    ", ".join(result.get("matched_skills") or []),
+                    ", ".join(result.get("missing_skills") or []),
+                    json.dumps(result.get("score_breakdown") or {}),
+                    1 if result.get("shortlisted") else 0,
+                )
+
+                cursor.execute(
+                    """
+                    INSERT INTO screenings (job_id, candidate_id, match_score,
+                        skill_score, keyword_score, experience_score,
+                        education_score, matched_skills, missing_skills,
+                        breakdown, shortlisted)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        match_score = VALUES(match_score),
+                        skill_score = VALUES(skill_score),
+                        keyword_score = VALUES(keyword_score),
+                        experience_score = VALUES(experience_score),
+                        education_score = VALUES(education_score),
+                        matched_skills = VALUES(matched_skills),
+                        missing_skills = VALUES(missing_skills),
+                        breakdown = VALUES(breakdown),
+                        shortlisted = VALUES(shortlisted)
+                    """,
+                    (job_id, candidate_id, *score_values),
+                )
+                cursor.execute(
+                    "SELECT screening_id FROM screenings "
+                    "WHERE job_id = %s AND candidate_id = %s",
+                    (job_id, candidate_id),
+                )
+                row = cursor.fetchone()
+                return row[0] if row else True
+    except Error as error:
+        print(f"TalentIQ DB write error: {error}")
+        return None
+
+
+_RANKING_QUERY = """
+    SELECT s.screening_id, s.job_id, j.title AS job_title, c.candidate_id,
+           c.name, c.email, c.phone, c.resume_filename AS filename,
+           c.job_category AS predicted_category, c.experience AS experience_years,
+           c.technical_skills, c.soft_skills, c.education, c.resume_text,
+           s.match_score, s.skill_score, s.keyword_score, s.experience_score,
+           s.education_score, s.matched_skills, s.missing_skills, s.breakdown,
+           s.shortlisted, s.created_at
+    FROM screenings s
+    JOIN candidates c ON c.candidate_id = s.candidate_id
+    JOIN jobs j ON j.job_id = s.job_id
+"""
+
+
+def get_rankings(job_id):
+    rows = _rows(
+        _RANKING_QUERY + " WHERE s.job_id = %s ORDER BY s.match_score DESC, c.name",
+        (job_id,),
+    )
+    cleaned = [_clean_candidate(row) for row in rows]
+
+    for position, row in enumerate(cleaned, start=1):
+        row["rank"] = position
+
+    return cleaned
+
+
+def get_all_rankings():
+    rows = _rows(_RANKING_QUERY + " ORDER BY s.created_at DESC, s.match_score DESC")
+    return [_clean_candidate(row) for row in rows]
+
+
+def get_candidate(candidate_id):
+    rows = _rows("SELECT * FROM candidates WHERE candidate_id = %s", (candidate_id,))
+    return _clean_candidate(rows[0]) if rows else None
+
+
+def list_candidates(limit=500):
+    """Candidate pool for talent search, deduplicated by email/file."""
+    rows = _rows(
+        "SELECT * FROM candidates ORDER BY created_at DESC LIMIT %s", (int(limit),)
+    )
+
+    candidates = []
+    seen = set()
+    for row in rows:
+        candidate = _clean_candidate(row)
+        key = (candidate.get("email") or "").strip().lower()
+        key = key or candidate.get("filename")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        candidates.append(candidate)
+
+    return candidates
+
+
+def set_shortlisted(screening_id, shortlisted):
+    existing = _rows(
+        "SELECT screening_id FROM screenings WHERE screening_id = %s",
+        (screening_id,),
+    )
+    if not existing:
+        return False
+
+    _write(
+        "UPDATE screenings SET shortlisted = %s WHERE screening_id = %s",
+        (1 if shortlisted else 0, screening_id),
+    )
+    return True
+
+
+def dashboard_stats():
+    rows = _rows(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM jobs) AS jobs,
+            (SELECT COUNT(*) FROM candidates) AS candidates,
+            (SELECT COUNT(*) FROM screenings) AS screenings,
+            (SELECT COUNT(*) FROM screenings WHERE shortlisted = 1) AS shortlisted,
+            (SELECT ROUND(AVG(match_score), 1) FROM screenings) AS avg_score
+        """
+    )
+
+    stats = rows[0] if rows else {}
+    return {
+        "jobs": int(stats.get("jobs") or 0),
+        "candidates": int(stats.get("candidates") or 0),
+        "screenings": int(stats.get("screenings") or 0),
+        "shortlisted": int(stats.get("shortlisted") or 0),
+        "avg_score": float(stats["avg_score"]) if stats.get("avg_score") is not None else 0.0,
+        "threshold": SHORTLIST_THRESHOLD,
+    }
+
+
+# --------------------------------------------------------------------------
+# Screening batches
+# --------------------------------------------------------------------------
+
+def record_screening_batch(job_id, results):
+    """Store one screening run (count + score summary) for history."""
+    results = results or []
+    if not job_id or not results:
+        return None
+
+    scores = [float(item.get("match_score") or 0) for item in results]
+    average = sum(scores) / len(scores)
+    top = max(scores)
+    shortlisted = sum(1 for item in results if item.get("shortlisted"))
+
+    return _write(
+        """
+        INSERT INTO screening_batches
+            (job_id, file_count, avg_score, top_score, shortlisted)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (job_id, len(results), round(average, 2), round(top, 2), shortlisted),
+    )
+
+
+def list_screening_batches(limit=40):
+    """Recent screening runs with their job details, newest first."""
+    rows = _rows(
+        """
+        SELECT b.batch_id, b.job_id, j.title, j.company, b.file_count,
+               b.avg_score, b.top_score, b.shortlisted, b.created_at
+        FROM screening_batches b
+        JOIN jobs j ON j.job_id = b.job_id
+        ORDER BY b.created_at DESC, b.batch_id DESC
+        LIMIT %s
+        """,
+        (int(limit),),
+    )
+
+    batches = []
+    for row in rows:
+        batch = dict(row)
+        batch["avg_score"] = float(batch.get("avg_score") or 0)
+        batch["top_score"] = float(batch.get("top_score") or 0)
+        batch["file_count"] = int(batch.get("file_count") or 0)
+        batch["shortlisted"] = int(batch.get("shortlisted") or 0)
+        if batch.get("created_at") is not None:
+            batch["created_at"] = batch["created_at"].strftime("%Y-%m-%d %H:%M")
+        batches.append(batch)
+
+    return batches
+
+
+def resume_files_for_job(job_id):
+    """Stored resume file names previously screened for a job."""
+    rows = _rows(
+        """
+        SELECT DISTINCT c.resume_path, c.resume_filename
+        FROM screenings s
+        JOIN candidates c ON c.candidate_id = s.candidate_id
+        WHERE s.job_id = %s
+        """,
+        (job_id,),
+    )
+    return rows
+=== D:\TalentIQ\database\schema.sql ===
+-- TalentIQ database schema
+-- Matches the existing talentiq_db tables (UUID / JSON based).
+-- initialise_database() also adds the job requirement columns
+-- to databases created by earlier versions.
+
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id VARCHAR(100) NOT NULL PRIMARY KEY,
+    title VARCHAR(255) NOT NULL,
+    company VARCHAR(200) DEFAULT '',
+    description TEXT NOT NULL,
+    required_skills JSON NOT NULL,
+    min_experience DECIMAL(4,1) DEFAULT 0,
+    education VARCHAR(200) DEFAULT '',
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS candidates (
+    candidate_id VARCHAR(36) NOT NULL PRIMARY KEY,
+    name VARCHAR(255) DEFAULT NULL,
+    email VARCHAR(255) DEFAULT NULL,
+    phone VARCHAR(30) DEFAULT NULL,
+    education JSON DEFAULT NULL,
+    experience DECIMAL(5,2) DEFAULT 0,
+    technical_skills JSON DEFAULT NULL,
+    soft_skills JSON DEFAULT NULL,
+    job_category VARCHAR(100) DEFAULT NULL,
+    classification_status VARCHAR(50) DEFAULT NULL,
+    resume_filename VARCHAR(255) DEFAULT NULL,
+    resume_path VARCHAR(500) DEFAULT NULL,
+    resume_text LONGTEXT,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_candidates_email (email),
+    INDEX idx_candidates_filename (resume_filename)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS screenings (
+    screening_id INT AUTO_INCREMENT PRIMARY KEY,
+    job_id VARCHAR(100) NOT NULL,
+    candidate_id VARCHAR(36) NOT NULL,
+    match_score DECIMAL(5,2) NOT NULL,
+    skill_score DECIMAL(5,2),
+    keyword_score DECIMAL(5,2),
+    experience_score DECIMAL(5,2),
+    education_score DECIMAL(5,2),
+    matched_skills TEXT,
+    missing_skills TEXT,
+    breakdown JSON,
+    shortlisted TINYINT(1) DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uniq_job_candidate (job_id, candidate_id),
+    CONSTRAINT fk_screening_job FOREIGN KEY (job_id)
+        REFERENCES jobs (job_id) ON DELETE CASCADE,
+    CONSTRAINT fk_screening_candidate FOREIGN KEY (candidate_id)
+        REFERENCES candidates (candidate_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS screening_batches (
+    batch_id INT AUTO_INCREMENT PRIMARY KEY,
+    job_id VARCHAR(100) NOT NULL,
+    file_count INT DEFAULT 0,
+    avg_score DECIMAL(5,2) DEFAULT 0,
+    top_score DECIMAL(5,2) DEFAULT 0,
+    shortlisted INT DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_batch_job FOREIGN KEY (job_id)
+        REFERENCES jobs (job_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+=== D:\TalentIQ\database\__init__.py ===
+=== D:\TalentIQ\modules\bulk_intake.py ===
+"""
+Bulk intake helpers.
+
+- extract_zip: pull PDF/DOCX resumes out of an uploaded ZIP archive.
+- results_from_csv: score candidates described in a CSV file without
+  needing a resume document per row.
+"""
+
+import io
+import re
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+from modules.job_matcher import score_candidate
+from modules.skills import canonical_skill, extract_skills
+
+RESUME_EXTENSIONS = {".pdf", ".docx"}
+MAX_ZIP_ENTRIES = 200
+
+_NAME_COLUMNS = ("name", "candidate", "candidate name", "full name", "fullname")
+_EMAIL_COLUMNS = ("email", "e-mail", "mail")
+_PHONE_COLUMNS = ("phone", "mobile", "phone number", "contact")
+_SKILL_COLUMNS = ("skills", "technical skills", "key skills", "skill set", "technologies")
+_EXPERIENCE_COLUMNS = ("experience", "experience_years", "years of experience",
+                       "experience (years)", "years")
+_EDUCATION_COLUMNS = ("education", "degree", "qualification")
+_TEXT_COLUMNS = ("resume_text", "summary", "profile", "about", "notes",
+                 "description", "resume")
+
+
+def _bytes(uploaded_file):
+    """Uploaded-file bytes across Streamlit and plain file-like objects."""
+    raw = uploaded_file.getbuffer()
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw)
+    return raw.getvalue()
+
+
+def _safe_stem(name):
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(name).stem)[:70].strip("_")
+    return stem or "resume"
+
+
+def extract_zip(uploaded_file, destination, max_bytes):
+    """Extract supported resumes from a ZIP upload into `destination`.
+
+    Returns (paths, errors). Entries are written under generated names so
+    archive paths can never escape the upload folder.
+    """
+    errors = []
+    paths = []
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(_bytes(uploaded_file)))
+    except zipfile.BadZipFile:
+        return [], [{"filename": uploaded_file.name,
+                     "error": "Not a valid ZIP archive."}]
+
+    entries = [info for info in archive.infolist() if not info.is_dir()]
+    if len(entries) > MAX_ZIP_ENTRIES:
+        return [], [{"filename": uploaded_file.name,
+                     "error": f"ZIP contains more than {MAX_ZIP_ENTRIES} files."}]
+
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    for index, info in enumerate(entries, start=1):
+        name = Path(info.filename)
+        if name.name.startswith(".") or "__MACOSX" in info.filename:
+            continue
+        if name.suffix.lower() not in RESUME_EXTENSIONS:
+            continue
+        if info.file_size > max_bytes:
+            errors.append({"filename": info.filename,
+                           "error": f"File exceeds the {max_bytes // (1024 * 1024)} MB limit."})
+            continue
+
+        try:
+            data = archive.read(info)
+        except (RuntimeError, zipfile.BadZipFile) as error:
+            errors.append({"filename": info.filename, "error": str(error)})
+            continue
+
+        target = destination / f"{_safe_stem(name.name)}_{stamp}_{index}{name.suffix.lower()}"
+        target.write_bytes(data)
+        paths.append(target)
+
+    if not paths and not errors:
+        errors.append({"filename": uploaded_file.name,
+                       "error": "No PDF or DOCX files found in the archive."})
+
+    return paths, errors
+
+
+def _read_csv(uploaded_file):
+    raw = _bytes(uploaded_file)
+    last_error = None
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            frame = pd.read_csv(io.BytesIO(raw), encoding=encoding)
+            frame.columns = [str(column).strip() for column in frame.columns]
+            return frame, None
+        except (UnicodeDecodeError, pd.errors.ParserError) as error:
+            last_error = error
+    return None, str(last_error or "Could not read the CSV file.")
+
+
+def _pick(row, names):
+    lowered = {str(key).strip().lower(): key for key in row.index}
+    for name in names:
+        if name in lowered:
+            value = row[lowered[name]]
+            if pd.notna(value) and str(value).strip():
+                return str(value).strip()
+    return ""
+
+
+def _split_skills(value):
+    if not value:
+        return []
+    parts = re.split(r"[,;|/]", value)
+    skills = []
+    for part in parts:
+        cleaned = canonical_skill(part) or part.strip()
+        if cleaned and cleaned.lower() not in {skill.lower() for skill in skills}:
+            skills.append(cleaned)
+    return skills
+
+
+def _years(value):
+    try:
+        return float(str(value).replace("+", "").strip()) if value else None
+    except ValueError:
+        return None
+
+
+def results_from_csv(uploaded_file, profile, shortlist_threshold=None):
+    """Score every row of a candidate CSV against a job profile.
+
+    Returns (results, errors). Only the `name` column is required; any
+    skills/summary/experience columns are used when present.
+    """
+    frame, error = _read_csv(uploaded_file)
+    if frame is None:
+        return [], [{"filename": uploaded_file.name, "error": error}]
+    if frame.empty:
+        return [], [{"filename": uploaded_file.name, "error": "CSV has no rows."}]
+
+    has_name = any(column.strip().lower() in _NAME_COLUMNS for column in frame.columns)
+    if not has_name:
+        return [], [{
+            "filename": uploaded_file.name,
+            "error": "CSV needs a 'name' column (email, skills, experience, "
+                     "education and summary are optional).",
+        }]
+
+    results = []
+    errors = []
+    for position, (_, row) in enumerate(frame.iterrows(), start=2):
+        name = _pick(row, _NAME_COLUMNS)
+        if not name:
+            errors.append({"filename": f"row {position}", "error": "Missing name."})
+            continue
+
+        skills = _split_skills(_pick(row, _SKILL_COLUMNS))
+        education = _pick(row, _EDUCATION_COLUMNS)
+        text = _pick(row, _TEXT_COLUMNS)
+        years = _years(_pick(row, _EXPERIENCE_COLUMNS))
+
+        if not text:
+            text = " ".join(
+                part for part in [
+                    name,
+                    _pick(row, _SKILL_COLUMNS),
+                    education,
+                    f"{years:g} years of experience" if years else "",
+                ] if part
+            )
+        elif not skills:
+            skills = extract_skills(text)["technical"]
+
+        candidate = {
+            "filename": f"{_safe_stem(name)}.csv",
+            "name": name,
+            "email": _pick(row, _EMAIL_COLUMNS),
+            "phone": _pick(row, _PHONE_COLUMNS),
+            "education": [education] if education else [],
+            "experience_years": years,
+            "resume_text": text,
+            "technical_skills": skills or extract_skills(text)["technical"],
+            "soft_skills": [],
+            "predicted_category": None,
+        }
+
+        try:
+            scored = score_candidate(
+                profile, candidate, shortlist_threshold=shortlist_threshold
+            )
+        except Exception as exception:  # one bad row must not stop the import
+            errors.append({"filename": f"row {position} ({name})",
+                           "error": str(exception)})
+            continue
+
+        results.append({**candidate, **scored, "source": "csv"})
+
+    return results, errors
+=== D:\TalentIQ\modules\classifier.py ===
+
+from pathlib import Path
+import joblib
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = BASE_DIR / "models" / "talentiq_resume_classifier.pkl"
+
+_classifier_bundle = None
+
+
+def load_classifier():
+    """Load the trained TalentIQ resume classifier."""
+    global _classifier_bundle
+
+    if _classifier_bundle is None:
+        if not MODEL_PATH.exists():
+            raise FileNotFoundError(
+                f"Trained model not found: {MODEL_PATH}"
+            )
+
+        _classifier_bundle = joblib.load(MODEL_PATH)
+
+    return _classifier_bundle
+
+
+def classify_resume(resume_text, skills=""):
+    """
+    Predict the resume's job category.
+
+    Returns the predicted category and model name.
+    This is a category prediction, not a job suitability score.
+    """
+    if not isinstance(resume_text, str) or not resume_text.strip():
+        raise ValueError("Resume text cannot be empty.")
+
+    if not isinstance(skills, str):
+        skills = str(skills)
+
+    combined_text = (
+        resume_text.strip() + " " + skills.strip()
+    )
+
+    bundle = load_classifier()
+    model = bundle["model"]
+
+    prediction = model.predict([combined_text])[0]
+
+    return {
+        "predicted_category": prediction,
+        "model_name": bundle["model_name"]
+    }
+=== D:\TalentIQ\modules\jd_parser.py ===
+"""
+Job description autofill.
+
+Pulls a title, company, required skills, minimum experience and the
+education requirement out of pasted job-description text.
+"""
+
+import re
+
+from modules.skills import extract_skills
+
+_TITLE_RE = re.compile(
+    r"^\s*(?:job\s*title|position|role)\s*[:\-]\s*(.+)$", re.IGNORECASE | re.MULTILINE
+)
+_COMPANY_RE = re.compile(
+    r"^\s*(?:company|organisation|organization|employer)\s*[:\-]\s*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_EXPERIENCE_PATTERNS = [
+    r"(\d+(?:\.\d+)?)\s*\+?\s*(?:-|â€“|to)\s*\d+(?:\.\d+)?\s*(?:years?|yrs?)",
+    r"(?:minimum|min\.?|at least|over|more than)\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)",
+    r"(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\s*(?:of\s+)?(?:relevant\s+)?(?:experience|exp)",
+    r"(?:experience|exp)\s*[:\-]?\s*(?:minimum\s*)?(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)",
+]
+
+_DEGREE_RE = re.compile(
+    r"[^.\n;]*(?:bachelor|master|ph\.?\s?d|b\.?\s?tech|m\.?\s?tech|b\.?\s?e\.?\b|"
+    r"m\.?\s?sc|b\.?\s?sc|mca|bca|mba|degree|diploma)[^.\n;]*",
+    re.IGNORECASE,
+)
+
+
+def _clean_line(value):
+    line = value.strip().strip("-:â€¢\t ")
+    return line[:120].strip()
+
+
+def _guess_title(text):
+    match = _TITLE_RE.search(text)
+    if match:
+        return _clean_line(match.group(1))
+
+    for line in text.splitlines():
+        candidate = line.strip().strip("#*- ").strip()
+        if not candidate:
+            continue
+        words = candidate.split()
+        if (
+            2 <= len(words) <= 7
+            and 4 <= len(candidate) <= 70
+            and not candidate.endswith((".", ","))
+            and not re.search(r"\b(we are|we're|looking for|responsibilities)\b",
+                              candidate, re.IGNORECASE)
+        ):
+            return candidate
+        break
+
+    return ""
+
+
+def _guess_company(text):
+    match = _COMPANY_RE.search(text)
+    return _clean_line(match.group(1)) if match else ""
+
+
+def _guess_experience(text):
+    for pattern in _EXPERIENCE_PATTERNS:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if not match:
+            continue
+        try:
+            value = float(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= value <= 40:
+            return value
+    return 0.0
+
+
+def _guess_education(text):
+    for match in _DEGREE_RE.finditer(text):
+        fragment = _clean_line(match.group(0))
+        if len(fragment) < 6:
+            continue
+        if re.fullmatch(r"(?i)(?:a\s+)?degree", fragment):
+            continue
+        return fragment
+    return ""
+
+
+def parse_job_description(text):
+    """Return the structured fields detected in a job description."""
+    text = text or ""
+    skills = extract_skills(text)["technical"]
+    return {
+        "title": _guess_title(text),
+        "company": _guess_company(text),
+        "required_skills": skills[:15],
+        "min_experience": _guess_experience(text),
+        "education": _guess_education(text),
+        "description": text.strip(),
+    }
+=== D:\TalentIQ\modules\job_matcher.py ===
+"""
+TalentIQ job matching engine.
+
+Scores a parsed resume against a job profile using
+skill coverage, keyword coverage, TF-IDF semantic similarity,
+experience fit and education fit.
+"""
+
+import re
+from dataclasses import dataclass, field
+
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from config import SCORE_WEIGHTS, SHORTLIST_THRESHOLD
+from modules.skills import (
+    canonical_skill,
+    extract_skills,
+    normalise,
+    skill_in_text,
+)
+
+_DEGREE_LEVELS = [
+    (r"\bph\.?\s?d\b|\bdoctorate\b|\bdoctoral\b", 5, "PhD"),
+    (r"\bm\.?\s?tech\b|\bm\.e\.?\b|\bmaster(?:'s)?\b|\bmba\b|\bm\.?\s?sc\b|\bmca\b|\bm\.?\s?com\b", 4, "Master's"),
+    (r"\bb\.?\s?tech\b|\bb\.e\.?\b|\bbachelor(?:'s)?\b|\bb\.?\s?sc\b|\bbca\b|\bb\.?\s?com\b", 3, "Bachelor's"),
+    (r"\bdiploma\b", 2, "Diploma"),
+    (r"\bhigh school\b|\b12th\b|\bhsc\b|\bintermediate\b", 1, "High school"),
+]
+
+RECOMMENDATION_BANDS = [
+    (75, "Strong match"),
+    (60, "Good match"),
+    (45, "Potential"),
+    (0, "Not suitable"),
+]
+
+
+@dataclass
+class JobProfile:
+    """A job description plus the requirements used for screening."""
+
+    title: str
+    description: str = ""
+    required_skills: list = field(default_factory=list)
+    min_experience: float = 0.0
+    education: str = ""
+    company: str = ""
+    job_id: int | None = None
+
+    def to_dict(self):
+        return {
+            "job_id": self.job_id,
+            "title": self.title,
+            "company": self.company,
+            "description": self.description,
+            "required_skills": list(self.required_skills),
+            "min_experience": float(self.min_experience or 0),
+            "education": self.education or "",
+        }
+
+    @classmethod
+    def from_row(cls, row):
+        """Build a profile from a database job row."""
+        raw_skills = row.get("required_skills") or ""
+        if isinstance(raw_skills, str):
+            required = [part.strip() for part in raw_skills.split(",") if part.strip()]
+        else:
+            required = list(raw_skills)
+
+        return cls(
+            job_id=row.get("job_id"),
+            title=row.get("title") or "",
+            company=row.get("company") or "",
+            description=row.get("description") or "",
+            required_skills=required,
+            min_experience=float(row.get("min_experience") or 0),
+            education=row.get("education") or "",
+        )
+
+
+def degree_level(text):
+    """Return (level, label) for the highest degree mentioned in text."""
+    searchable = normalise(text)
+    best_level, best_label = 0, ""
+
+    for pattern, level, label in _DEGREE_LEVELS:
+        if level > best_level and re.search(pattern, searchable, flags=re.IGNORECASE):
+            best_level, best_label = level, label
+
+    return best_level, best_label
+
+
+def required_degree_level(profile):
+    """Degree requirement taken from the structured field, else the JD text."""
+    level, label = degree_level(profile.education)
+    if level:
+        return level, label
+
+    return degree_level(profile.description)
+
+
+def keyword_list(text, top_n=30):
+    """Most informative keyword terms in the job description."""
+    if not text or len(text.split()) < 3:
+        return []
+
+    try:
+        vectorizer = TfidfVectorizer(
+            stop_words="english",
+            ngram_range=(1, 2),
+            min_df=1,
+            sublinear_tf=True,
+            lowercase=True,
+        )
+        matrix = vectorizer.fit_transform([text])
+    except ValueError:
+        return []
+
+    scores = matrix.toarray()[0]
+    names = vectorizer.get_feature_names_out()
+
+    ranked = sorted(zip(names, scores), key=lambda item: item[1], reverse=True)
+
+    keywords = []
+    for term, _score in ranked:
+        term = term.strip()
+        if len(term) < 3 or term in ENGLISH_STOP_WORDS:
+            continue
+        if term.isdigit():
+            continue
+        keywords.append(term)
+        if len(keywords) >= top_n:
+            break
+
+    return keywords
+
+
+def _keyword_coverage(keywords, resume_text):
+    """Share of job keywords that appear in the resume."""
+    if not keywords or not resume_text:
+        return None
+
+    searchable = normalise(resume_text)
+    hits = 0
+
+    for keyword in keywords:
+        pattern = r"(?<![a-z0-9])" + re.escape(keyword) + r"(?![a-z0-9])"
+        if re.search(pattern, searchable):
+            hits += 1
+
+    return hits / len(keywords)
+
+
+def _semantic_similarity(job_text, resume_text):
+    """TF-IDF cosine similarity between the JD and the resume."""
+    if not job_text or not resume_text:
+        return None
+
+    try:
+        vectorizer = TfidfVectorizer(
+            stop_words="english",
+            ngram_range=(1, 2),
+            min_df=1,
+            sublinear_tf=True,
+        )
+        matrix = vectorizer.fit_transform([job_text, resume_text])
+    except ValueError:
+        return None
+
+    return float(cosine_similarity(matrix[0:1], matrix[1:2])[0][0])
+
+
+def _experience_score(profile, candidate_years):
+    """0-1 fit against the minimum experience requirement (None if unstated)."""
+    required = float(profile.min_experience or 0)
+    if required <= 0:
+        return None
+
+    years = float(candidate_years or 0)
+    return max(0.0, min(1.0, years / required))
+
+
+def _education_score(profile, candidate):
+    """0-1 fit against the degree requirement (None if unstated)."""
+    required_level, _label = required_degree_level(profile)
+    if not required_level:
+        return None
+
+    resume_text = candidate.get("resume_text") or ""
+    education_text = " ".join(candidate.get("education") or [])
+    candidate_level, _ = degree_level(f"{resume_text} {education_text}")
+
+    if candidate_level >= required_level:
+        return 1.0
+    if candidate_level == required_level - 1:
+        return 0.7
+
+    return 0.35
+
+
+def _combine(components, weights):
+    """Weighted average that ignores unavailable components."""
+    total_weight = 0.0
+    total = 0.0
+
+    for key, score in components.items():
+        if score is None:
+            continue
+        weight = weights.get(key, 0)
+        total += score * weight
+        total_weight += weight
+
+    if not total_weight:
+        return 0.0
+
+    return total / total_weight
+
+
+def _required_skills(profile):
+    """Explicit requirements, else skills inferred from the JD."""
+    explicit = [canonical_skill(skill) for skill in profile.required_skills if str(skill).strip()]
+    explicit = list(dict.fromkeys(explicit))
+
+    if explicit:
+        return explicit
+
+    inferred = extract_skills(profile.description)["technical"]
+    return inferred[:15]
+
+
+def _pick_recommendation(score):
+    for threshold, label in RECOMMENDATION_BANDS:
+        if score >= threshold:
+            return label
+
+    return "Not suitable"
+
+
+def score_candidate(profile, candidate, shortlist_threshold=None):
+    """
+    Score one parsed candidate against a job profile.
+
+    `candidate` needs resume_text and may include technical_skills,
+    experience_years, education, predicted_category.
+    """
+    if shortlist_threshold is None:
+        shortlist_threshold = SHORTLIST_THRESHOLD
+
+    resume_text = candidate.get("resume_text") or ""
+    job_text = " ".join(
+        part for part in [profile.title, profile.description] if part
+    ).strip()
+
+    required = _required_skills(profile)
+    candidate_skills = list(candidate.get("technical_skills") or [])
+    detected_lower = {skill.lower() for skill in candidate_skills}
+
+    matched, missing = [], []
+    for skill in required:
+        if skill.lower() in detected_lower or skill_in_text(skill, resume_text):
+            matched.append(skill)
+        else:
+            missing.append(skill)
+
+    skill_score = (len(matched) / len(required)) if required else None
+    keyword_score = _keyword_coverage(keyword_list(profile.description), resume_text)
+    semantic = _semantic_similarity(job_text, resume_text)
+    semantic_score = min(1.0, semantic * 2.5) if semantic is not None else None
+    experience_score = _experience_score(profile, candidate.get("experience_years"))
+    education_score = _education_score(profile, candidate)
+
+    components = {
+        "skills": skill_score,
+        "keywords": keyword_score,
+        "semantic": semantic_score,
+        "experience": experience_score,
+        "education": education_score,
+    }
+
+    combined = _combine(components, SCORE_WEIGHTS)
+    match_score = round(combined * 100, 1)
+
+    breakdown = {}
+    component_scores = {}
+    for key, value in components.items():
+        if value is None:
+            continue
+        component_scores[key] = round(value * 100, 1)
+        breakdown[key] = {
+            "score": round(value * 100, 1),
+            "weight": round(SCORE_WEIGHTS.get(key, 0) * 100, 1),
+        }
+
+    result = {
+        "match_score": match_score,
+        "component_scores": component_scores,
+        "score_breakdown": breakdown,
+        "matched_skills": matched,
+        "missing_skills": missing,
+        "required_skills": required,
+        "recommendation": _pick_recommendation(match_score),
+        "shortlisted": match_score >= float(shortlist_threshold),
+        "semantic_similarity": round((semantic or 0) * 100, 1),
+        "experience_required": float(profile.min_experience or 0),
+        "degree_required": required_degree_level(profile)[1],
+        "candidate_degree": degree_level(
+            f"{resume_text} {' '.join(candidate.get('education') or [])}"
+        )[1],
+    }
+
+    return result
+=== D:\TalentIQ\modules\report.py ===
+"""
+Excel shortlist report.
+
+Builds a styled .xlsx workbook with a summary sheet, the ranked
+shortlist and a skill-gap sheet.
+"""
+
+import io
+from datetime import datetime
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+INK = "0B1220"
+ACCENT = "4F46E5"
+HEADER_TEXT = "FFFFFF"
+ZEBRA = "F3F5FB"
+GREEN = "047857"
+AMBER = "B45309"
+RED = "B91C1C"
+
+_thin = Side(style="thin", color="D7DCEA")
+BORDER = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+
+
+def _score_colour(score):
+    if score >= 75:
+        return GREEN
+    if score >= 50:
+        return AMBER
+    return RED
+
+
+def _style_header(sheet, row=1):
+    for cell in sheet[row]:
+        cell.font = Font(bold=True, color=HEADER_TEXT, size=10)
+        cell.fill = PatternFill("solid", fgColor=ACCENT)
+        cell.alignment = Alignment(vertical="center")
+        cell.border = BORDER
+    sheet.row_dimensions[row].height = 22
+
+
+def _widths(sheet, widths):
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+
+
+def build_excel_report(job, results, threshold=60):
+    """Return the workbook bytes for a job's ranked screening results."""
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = "Summary"
+
+    job = job or {}
+    results = sorted(
+        results or [], key=lambda item: float(item.get("match_score") or 0), reverse=True
+    )
+    scores = [float(item.get("match_score") or 0) for item in results]
+    shortlisted = [item for item in results if item.get("shortlisted")]
+
+    summary["A1"] = "TalentIQ shortlist report"
+    summary["A1"].font = Font(bold=True, size=16, color=INK)
+    summary["A2"] = (
+        f"{job.get('title') or 'Job profile'}"
+        f"{' Â· ' + job['company'] if job.get('company') else ''}"
+    )
+    summary["A2"].font = Font(size=12, color=ACCENT, bold=True)
+    summary["A3"] = f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    summary["A3"].font = Font(size=9, color="6B7280")
+
+    summary["A5"] = "Requirement"
+    summary["B5"] = "Value"
+    _style_header(summary, 5)
+    rows = [
+        ("Candidates screened", len(results)),
+        ("Shortlisted", len(shortlisted)),
+        ("Shortlist threshold", f"{threshold}%"),
+        ("Average match", f"{sum(scores) / len(scores):.1f}%" if scores else "0%"),
+        ("Top score", f"{max(scores):.1f}%" if scores else "0%"),
+        ("Required skills", ", ".join(job.get("required_skills") or []) or "â€”"),
+        ("Minimum experience", f"{float(job.get('min_experience') or 0):g} yrs"),
+        ("Education", job.get("education") or "â€”"),
+    ]
+    for offset, (label, value) in enumerate(rows, start=6):
+        summary.cell(row=offset, column=1, value=label).font = Font(bold=True, size=10)
+        summary.cell(row=offset, column=2, value=value).font = Font(size=10)
+    _widths(summary, [24, 90])
+
+    sheet = workbook.create_sheet("Shortlist")
+    headers = [
+        "Rank", "Candidate", "Email", "Phone", "Match %", "Verdict",
+        "Shortlisted", "Experience (yrs)", "Degree", "Matched skills",
+        "Missing skills",
+    ]
+    sheet.append(headers)
+    _style_header(sheet)
+
+    for rank, candidate in enumerate(results, start=1):
+        score = float(candidate.get("match_score") or 0)
+        row = [
+            rank,
+            candidate.get("name") or candidate.get("filename") or "Candidate",
+            candidate.get("email") or "",
+            candidate.get("phone") or "",
+            score,
+            candidate.get("recommendation") or "",
+            "Yes" if candidate.get("shortlisted") else "No",
+            float(candidate.get("experience_years") or 0),
+            candidate.get("candidate_degree") or "",
+            ", ".join(candidate.get("matched_skills") or []),
+            ", ".join(candidate.get("missing_skills") or []),
+        ]
+        sheet.append(row)
+        row_index = sheet.max_row
+
+        for cell in sheet[row_index]:
+            cell.border = BORDER
+            cell.alignment = Alignment(vertical="top", wrap_text=cell.column >= 10)
+            cell.font = Font(size=10)
+            if row_index % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor=ZEBRA)
+
+        score_cell = sheet.cell(row=row_index, column=5)
+        score_cell.font = Font(size=10, bold=True, color=_score_colour(score))
+        score_cell.number_format = "0.0"
+        sheet.cell(row=row_index, column=1).alignment = Alignment(horizontal="center")
+
+    sheet.freeze_panes = "A2"
+    _widths(sheet, [6, 24, 28, 16, 9, 14, 11, 16, 20, 42, 42])
+
+    gaps = {}
+    for candidate in results:
+        for skill in candidate.get("missing_skills") or []:
+            gaps[skill] = gaps.get(skill, 0) + 1
+
+    gaps_sheet = workbook.create_sheet("Skill gaps")
+    gaps_sheet.append(["Missing skill", "Candidates missing it"])
+    _style_header(gaps_sheet)
+    for skill, count in sorted(gaps.items(), key=lambda item: item[1], reverse=True):
+        gaps_sheet.append([skill, count])
+        for cell in gaps_sheet[gaps_sheet.max_row]:
+            cell.border = BORDER
+            cell.font = Font(size=10)
+    _widths(gaps_sheet, [48, 22])
+    gaps_sheet.freeze_panes = "A2"
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+=== D:\TalentIQ\modules\resume_parser.py ===
+
+import re
+from pathlib import Path
+
+from pypdf import PdfReader
+from docx import Document
+
+
+# ==========================================
+# TALENTIQ RESUME PARSER
+# Supports PDF and DOCX files
+# ==========================================
+
+def extract_pdf_text(file_path):
+    """Extract text from a PDF resume."""
+
+    reader = PdfReader(str(file_path))
+
+    if reader.is_encrypted:
+        raise ValueError("Password-protected PDF files are not supported.")
+
+    pages = []
+
+    for page in reader.pages:
+        pages.append(page.extract_text() or "")
+
+    return "\n".join(pages)
+
+
+def extract_docx_text(file_path):
+    """Extract text from a DOCX resume."""
+
+    document = Document(str(file_path))
+
+    paragraphs = [
+        paragraph.text.strip()
+        for paragraph in document.paragraphs
+        if paragraph.text.strip()
+    ]
+
+    # Also extract text from tables.
+    for table in document.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                if cell.text.strip():
+                    paragraphs.append(cell.text.strip())
+
+    return "\n".join(paragraphs)
+
+
+def extract_email(text):
+    """Find the first email address."""
+
+    pattern = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+
+    match = re.search(pattern, text)
+
+    return match.group(0) if match else None
+
+
+def extract_phone(text):
+    """Find a likely phone number."""
+
+    pattern = r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\d[\s.-]?){9,12}\d(?!\w)"
+
+    matches = re.findall(pattern, text)
+
+    for number in matches:
+        digits = re.sub(r"\D", "", number)
+
+        if 10 <= len(digits) <= 13:
+            return number.strip()
+
+    return None
+
+
+def extract_name(text):
+    """
+    Estimate the candidate name from the beginning
+    of the resume. This is a heuristic, not guaranteed.
+    """
+
+    ignored_words = {
+        "resume",
+        "curriculum vitae",
+        "cv",
+        "profile",
+        "contact",
+        "career objective",
+        "professional summary"
+    }
+
+    lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    for line in lines[:8]:
+
+        if line.lower() in ignored_words:
+            continue
+
+        if "@" in line or re.search(r"\d", line):
+            continue
+
+        if len(line) > 60:
+            continue
+
+        words = line.split()
+
+        if 2 <= len(words) <= 4:
+            if all(re.fullmatch(r"[A-Za-z][A-Za-z.'-]*", word) for word in words):
+                return line
+
+    return None
+
+
+def extract_education(text):
+    """Identify education-related lines."""
+
+    keywords = [
+        "bachelor",
+        "master",
+        "b.tech",
+        "b.e.",
+        "b.e ",
+        "m.tech",
+        "m.e.",
+        "b.sc",
+        "m.sc",
+        "bca",
+        "mca",
+        "ph.d",
+        "diploma",
+        "degree",
+        "university",
+        "college",
+        "education"
+    ]
+
+    education_lines = []
+
+    for line in text.splitlines():
+
+        cleaned = re.sub(r"\s+", " ", line).strip()
+
+        if not cleaned:
+            continue
+
+        if any(keyword in cleaned.lower() for keyword in keywords):
+            education_lines.append(cleaned)
+
+    return list(dict.fromkeys(education_lines))[:15]
+
+
+def extract_experience(text):
+    """
+    Extract explicitly mentioned years of experience.
+    Returns None if no clear value is found.
+    """
+
+    patterns = [
+        r"(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+of\s+(?:experience|expertise)",
+        r"experience\s*[:\-]\s*(\d+(?:\.\d+)?)\s*(?:years?|yrs?)",
+        r"(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+(?:experience|working experience)",
+        r"over\s+(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)"
+    ]
+
+    for pattern in patterns:
+        matches = re.findall(pattern, text, flags=re.IGNORECASE)
+
+        if matches:
+            try:
+                return max(float(value) for value in matches)
+            except ValueError:
+                pass
+
+    return None
+
+
+def parse_resume(file_path):
+    """
+    Main resume parser.
+
+    Input:
+        PDF or DOCX file path.
+
+    Output:
+        Dictionary containing extracted candidate details.
+    """
+
+    file_path = Path(file_path)
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Resume file not found: {file_path}"
+        )
+
+    extension = file_path.suffix.lower()
+
+    if extension == ".pdf":
+        resume_text = extract_pdf_text(file_path)
+
+    elif extension == ".docx":
+        resume_text = extract_docx_text(file_path)
+
+    else:
+        raise ValueError(
+            "Unsupported file format. Upload PDF or DOCX."
+        )
+
+    resume_text = resume_text.strip()
+
+    if len(resume_text) < 30:
+        raise ValueError(
+            "Could not extract enough text. "
+            "The resume may be scanned or image-based."
+        )
+
+    result = {
+        "filename": file_path.name,
+        "name": extract_name(resume_text),
+        "email": extract_email(resume_text),
+        "phone": extract_phone(resume_text),
+        "education": extract_education(resume_text),
+        "experience_years": extract_experience(resume_text),
+        "resume_text": resume_text,
+        "character_count": len(resume_text)
+    }
+
+    return result
+=== D:\TalentIQ\modules\screening.py ===
+"""
+TalentIQ screening service.
+
+Ties together parsing, skill extraction, classification,
+job matching and candidate ranking.
+"""
+
+from config import SHORTLIST_THRESHOLD
+from modules.classifier import classify_resume
+from modules.job_matcher import score_candidate
+from modules.resume_parser import parse_resume
+from modules.skills import extract_skills
+
+
+def analyse_resume(file_path, job_profile, classify=True, shortlist_threshold=None):
+    """Parse and screen a single PDF/DOCX resume against a job profile."""
+    parsed = parse_resume(file_path)
+    skill_data = extract_skills(parsed["resume_text"])
+
+    predicted_category = None
+    model_name = None
+    if classify:
+        try:
+            prediction = classify_resume(
+                parsed["resume_text"],
+                ", ".join(skill_data["technical"]),
+            )
+            predicted_category = prediction["predicted_category"]
+            model_name = prediction["model_name"]
+        except (FileNotFoundError, ValueError):
+            predicted_category = None
+
+    candidate = {
+        **parsed,
+        "technical_skills": skill_data["technical"],
+        "soft_skills": skill_data["soft"],
+        "skills_by_category": skill_data["by_category"],
+        "predicted_category": predicted_category,
+        "model_name": model_name,
+    }
+
+    scored = score_candidate(
+        job_profile,
+        candidate,
+        shortlist_threshold=shortlist_threshold,
+    )
+
+    return {**candidate, **scored}
+
+
+def rank_results(results, shortlist_threshold=None):
+    """Sort candidates by score, assign ranks and the shortlist flag."""
+    if shortlist_threshold is None:
+        shortlist_threshold = SHORTLIST_THRESHOLD
+
+    ordered = sorted(
+        results,
+        key=lambda item: (
+            item.get("match_score", 0),
+            item.get("experience_years") or 0,
+            len(item.get("matched_skills") or []),
+        ),
+        reverse=True,
+    )
+
+    for position, candidate in enumerate(ordered, start=1):
+        candidate["rank"] = position
+        candidate["shortlisted"] = (
+            candidate.get("match_score", 0) >= float(shortlist_threshold)
+        )
+
+    return ordered
+
+
+def screen_resumes(
+    file_paths,
+    job_profile,
+    shortlist_threshold=None,
+    classify=True,
+    progress_callback=None,
+):
+    """
+    Screen multiple resumes.
+
+    Returns (ranked_results, errors) where errors is a list of
+    {"filename", "error"} dictionaries.
+    """
+    results = []
+    errors = []
+    total = len(file_paths)
+
+    for index, file_path in enumerate(file_paths, start=1):
+        try:
+            results.append(
+                analyse_resume(
+                    file_path,
+                    job_profile,
+                    classify=classify,
+                    shortlist_threshold=shortlist_threshold,
+                )
+            )
+        except Exception as error:  # keep one bad file from stopping the batch
+            errors.append(
+                {
+                    "filename": getattr(file_path, "name", str(file_path)),
+                    "error": str(error),
+                }
+            )
+
+        if progress_callback:
+            progress_callback(index / total if total else 1.0, index, total)
+
+    return rank_results(results, shortlist_threshold=shortlist_threshold), errors
+=== D:\TalentIQ\modules\skills.py ===
+"""
+TalentIQ skill extraction.
+
+Detects technical and soft skills inside resume or job-description text
+using a curated taxonomy and normalised alias matching.
+"""
+
+import re
+
+# category -> {canonical skill name: [aliases]}
+SKILL_TAXONOMY = {
+    "Programming Languages": {
+        "Python": ["python", "python3"],
+        "Java": ["java"],
+        "JavaScript": ["javascript", "js"],
+        "TypeScript": ["typescript"],
+        "C++": ["c++", "cpp"],
+        "C#": ["c#", "c sharp"],
+        "SQL": ["sql", "structured query language"],
+        "R": ["r programming", "r language", "rstudio"],
+        "Go": ["golang", "go language"],
+        "PHP": ["php"],
+        "Ruby": ["ruby", "ruby on rails"],
+        "Swift": ["swift"],
+        "Kotlin": ["kotlin"],
+        "Scala": ["scala"],
+        "MATLAB": ["matlab"],
+        "Bash/Shell": ["bash", "shell scripting", "powershell"],
+    },
+    "Machine Learning & AI": {
+        "Machine Learning": ["machine learning", "ml"],
+        "Deep Learning": ["deep learning", "neural networks"],
+        "Natural Language Processing": ["natural language processing", "nlp"],
+        "Computer Vision": ["computer vision", "opencv"],
+        "Scikit-learn": ["scikit-learn", "scikit learn", "sklearn"],
+        "TensorFlow": ["tensorflow"],
+        "PyTorch": ["pytorch"],
+        "Keras": ["keras"],
+        "XGBoost": ["xgboost"],
+        "LightGBM": ["lightgbm"],
+        "Transformers": ["transformers", "hugging face", "huggingface", "bert", "large language models", "llm", "llms"],
+        "Generative AI": ["generative ai", "gen ai", "genai"],
+        "Model Evaluation": ["model evaluation", "cross validation", "hyperparameter tuning", "model tuning"],
+        "Feature Engineering": ["feature engineering", "data preprocessing", "data cleaning"],
+        "Statistics": ["statistics", "statistical analysis", "statistical modeling"],
+        "Recommendation Systems": ["recommendation systems", "recommender systems"],
+    },
+    "Data & Analytics": {
+        "Pandas": ["pandas"],
+        "NumPy": ["numpy"],
+        "Matplotlib": ["matplotlib"],
+        "Seaborn": ["seaborn"],
+        "Plotly": ["plotly"],
+        "Excel": ["excel", "advanced excel", "ms excel"],
+        "Power BI": ["power bi", "powerbi"],
+        "Tableau": ["tableau"],
+        "Data Visualization": ["data visualization", "data visualisation", "dashboarding"],
+        "ETL": ["etl", "extract transform load"],
+        "Data Warehousing": ["data warehouse", "data warehousing"],
+        "Apache Spark": ["apache spark", "spark"],
+        "Hadoop": ["hadoop"],
+        "Kafka": ["kafka"],
+        "Airflow": ["airflow"],
+        "A/B Testing": ["a/b testing", "ab testing"],
+        "Big Data": ["big data"],
+    },
+    "Web & Backend": {
+        "Flask": ["flask"],
+        "Django": ["django"],
+        "FastAPI": ["fastapi"],
+        "REST API": ["rest api", "restful api", "rest apis", "restful services"],
+        "GraphQL": ["graphql"],
+        "Node.js": ["node.js", "nodejs", "node js"],
+        "React": ["react", "react.js", "reactjs"],
+        "Angular": ["angular"],
+        "Vue": ["vue.js", "vuejs"],
+        "Spring Boot": ["spring boot"],
+        "Streamlit": ["streamlit"],
+        "Microservices": ["microservices"],
+        "HTML/CSS": ["html", "css", "html5", "css3"],
+    },
+    "Databases": {
+        "MySQL": ["mysql"],
+        "PostgreSQL": ["postgresql", "postgres"],
+        "SQLite": ["sqlite"],
+        "MongoDB": ["mongodb", "mongo db"],
+        "Redis": ["redis"],
+        "Oracle": ["oracle database", "oracle db"],
+        "SQL Server": ["sql server", "mssql"],
+        "NoSQL": ["nosql"],
+    },
+    "Cloud & DevOps": {
+        "AWS": ["aws", "amazon web services"],
+        "Azure": ["azure", "microsoft azure"],
+        "GCP": ["gcp", "google cloud"],
+        "Docker": ["docker"],
+        "Kubernetes": ["kubernetes", "k8s"],
+        "Jenkins": ["jenkins"],
+        "CI/CD": ["ci/cd", "continuous integration", "continuous deployment"],
+        "Git": ["git", "github", "gitlab", "version control"],
+        "Linux": ["linux", "unix"],
+        "Terraform": ["terraform"],
+        "Ansible": ["ansible"],
+        "Nginx": ["nginx"],
+    },
+    "Testing & Quality": {
+        "Unit Testing": ["unit testing", "pytest", "unittest", "junit"],
+        "Selenium": ["selenium"],
+        "Automation Testing": ["automation testing", "test automation"],
+        "Manual Testing": ["manual testing"],
+        "Quality Assurance": ["quality assurance", "qa testing"],
+    },
+    "Business & Domain": {
+        "Project Management": ["project management", "project planning"],
+        "Agile": ["agile", "scrum", "kanban"],
+        "Jira": ["jira"],
+        "Salesforce": ["salesforce"],
+        "SAP": ["sap"],
+        "Accounting": ["accounting", "bookkeeping", "tally"],
+        "Financial Analysis": ["financial analysis", "financial modeling"],
+        "Recruitment": ["recruitment", "talent acquisition", "sourcing"],
+        "Payroll": ["payroll"],
+        "Digital Marketing": ["digital marketing"],
+        "SEO": ["seo", "search engine optimization"],
+        "Content Writing": ["content writing", "copywriting"],
+        "Customer Service": ["customer service", "customer support"],
+        "Supply Chain": ["supply chain"],
+        "Business Development": ["business development"],
+        "Market Research": ["market research"],
+    },
+    "Soft Skills": {
+        "Communication": ["communication", "verbal communication", "written communication"],
+        "Teamwork": ["teamwork", "team player", "team work"],
+        "Leadership": ["leadership", "team lead", "team leadership"],
+        "Problem Solving": ["problem solving", "problem-solving skills"],
+        "Critical Thinking": ["critical thinking"],
+        "Time Management": ["time management"],
+        "Adaptability": ["adaptability", "adaptable", "flexible"],
+        "Collaboration": ["collaboration", "cross-functional collaboration"],
+        "Presentation": ["presentation skills", "public speaking"],
+        "Negotiation": ["negotiation", "negotiation skills"],
+        "Mentoring": ["mentoring", "mentorship", "coaching"],
+        "Conflict Resolution": ["conflict resolution"],
+        "Attention to Detail": ["attention to detail", "detail oriented", "detail-oriented"],
+        "Creativity": ["creativity", "creative thinking"],
+        "Analytical Thinking": ["analytical thinking", "analytical skills", "analytical"],
+        "Stakeholder Management": ["stakeholder management", "stakeholder engagement"],
+        "Decision Making": ["decision making"],
+        "Ownership": ["ownership", "self-motivated", "self motivated"],
+    },
+}
+
+SOFT_CATEGORY = "Soft Skills"
+
+DASHES = "\u2010\u2011\u2012\u2013\u2014\u2015"
+
+
+def normalise(text):
+    """Lowercase and flatten dashes / spacing so aliases match reliably."""
+    if not text:
+        return ""
+
+    text = str(text).lower()
+    text = re.sub(f"[{DASHES}]", " ", text)
+    text = re.sub(r"\s*/\s*", "/", text)
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip()
+
+
+# Lookup table: normalised alias -> canonical skill name
+ALIAS_TO_SKILL = {}
+for _category, _skills in SKILL_TAXONOMY.items():
+    for _canonical, _aliases in _skills.items():
+        for _alias in [_canonical, *_aliases]:
+            ALIAS_TO_SKILL[normalise(_alias)] = _canonical
+
+
+def _alias_pattern(alias):
+    """Compile a boundary-aware regex for a normalised alias."""
+    escaped = re.escape(alias)
+
+    prefix = r"(?<![a-z0-9+#])" if alias[0].isalnum() else r"(?<![a-z0-9])"
+    suffix = r"(?![a-z0-9+#])" if alias[-1].isalnum() else r"(?![a-z0-9])"
+
+    return re.compile(prefix + escaped + suffix, re.IGNORECASE)
+
+
+_ALIAS_PATTERNS = []
+for _category, _skills in SKILL_TAXONOMY.items():
+    for _canonical, _aliases in _skills.items():
+        for _alias in [_canonical, *_aliases]:
+            normalised = normalise(_alias)
+            if normalised:
+                _ALIAS_PATTERNS.append(
+                    (normalised, _canonical, _category, _alias_pattern(normalised))
+                )
+
+# Longest aliases first so "scikit learn" wins over shorter overlaps.
+_ALIAS_PATTERNS.sort(key=lambda item: len(item[0]), reverse=True)
+
+
+def canonical_skill(name):
+    """Map a free-text skill name to its canonical taxonomy name."""
+    cleaned = normalise(name)
+    if not cleaned:
+        return ""
+
+    return ALIAS_TO_SKILL.get(cleaned, str(name).strip())
+
+
+def skill_category(name):
+    """Return the taxonomy category of a canonical skill, if known."""
+    for category, skills in SKILL_TAXONOMY.items():
+        if name in skills:
+            return category
+
+    return "Other"
+
+
+def extract_skills(text, include_soft=True, max_results=None):
+    """
+    Extract skills from resume / job-description text.
+
+    Returns a dictionary with the full list, technical and soft skills,
+    and skills grouped by taxonomy category.
+    """
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+
+    searchable = normalise(text)
+
+    found = {}
+    for _alias, canonical, category, pattern in _ALIAS_PATTERNS:
+        if canonical in found:
+            continue
+        if pattern.search(searchable):
+            found[canonical] = category
+
+    by_category = {}
+    for canonical, category in found.items():
+        by_category.setdefault(category, []).append(canonical)
+
+    for category in by_category:
+        by_category[category] = sorted(by_category[category])
+
+    technical = sorted(
+        skill for skill, category in found.items() if category != SOFT_CATEGORY
+    )
+    soft = sorted(
+        skill for skill, category in found.items() if category == SOFT_CATEGORY
+    )
+
+    if not include_soft:
+        soft = []
+        by_category.pop(SOFT_CATEGORY, None)
+
+    all_skills = technical + soft
+    if max_results:
+        all_skills = all_skills[:max_results]
+
+    return {
+        "all": all_skills,
+        "technical": technical,
+        "soft": soft,
+        "by_category": by_category,
+    }
+
+
+def skill_in_text(skill, text):
+    """Check whether a (possibly unknown) skill name appears in text."""
+    if not skill or not text:
+        return False
+
+    aliases = [skill]
+    for category, skills in SKILL_TAXONOMY.items():
+        if skill in skills:
+            aliases.extend(skills[skill])
+            break
+
+    searchable = normalise(text)
+
+    for alias in aliases:
+        normalised = normalise(alias)
+        if normalised and _alias_pattern(normalised).search(searchable):
+            return True
+
+    return False
+
+
+def all_skill_names():
+    """Every canonical skill name in the taxonomy."""
+    return sorted(ALIAS_TO_SKILL.values())
+
+
+def skill_aliases(name):
+    """All aliases belonging to a canonical skill name."""
+    aliases = [name]
+    for skills in SKILL_TAXONOMY.values():
+        if name in skills:
+            aliases.extend(skills[name])
+            break
+    return aliases
+
+
+def _highlight_pattern(alias):
+    """Case-insensitive pattern that tolerates spaces/dashes between words."""
+    words = [word for word in re.split(r"[\s\-_]+", str(alias).strip()) if word]
+    if not words:
+        return None
+
+    body = r"[\s\-_]+".join(re.escape(word) for word in words)
+    prefix = r"(?<![A-Za-z0-9+#])" if alias[0].isalnum() else r"(?<![A-Za-z0-9])"
+    suffix = r"(?![A-Za-z0-9+#])" if alias[-1].isalnum() else r"(?![A-Za-z0-9])"
+
+    return re.compile(prefix + body + suffix, re.IGNORECASE)
+
+
+def find_skill_spans(text, skills):
+    """
+    Locate non-overlapping skill mentions in raw text.
+
+    Returns a list of (start, end, canonical_skill) sorted by position.
+    Indices refer to the original text so it can be highlighted.
+    """
+    if not isinstance(text, str) or not text:
+        return []
+
+    found = []
+    for skill in skills:
+        for alias in skill_aliases(skill):
+            pattern = _highlight_pattern(alias)
+            if pattern is None:
+                continue
+            for match in pattern.finditer(text):
+                if match.end() > match.start():
+                    found.append((match.start(), match.end(), skill))
+
+    found.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+
+    spans = []
+    cursor = 0
+    for start, end, skill in found:
+        if start < cursor:
+            continue
+        spans.append((start, end, skill))
+        cursor = end
+
+    return spans
+=== D:\TalentIQ\modules\talent_search.py ===
+"""
+TalentIQ talent-pool search.
+
+Ranks stored candidates against a free-text query such as
+"python nlp with flask experience".
+"""
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from modules.skills import extract_skills, skill_in_text
+
+
+def _candidate_text(candidate):
+    return " ".join(
+        part
+        for part in [
+            candidate.get("resume_text") or "",
+            " ".join(candidate.get("technical_skills") or []),
+            " ".join(candidate.get("soft_skills") or []),
+            candidate.get("predicted_category") or "",
+        ]
+        if part
+    )
+
+
+def search_candidates(query, candidates, limit=20, min_score=0.0):
+    """
+    Rank candidates against a free-text query.
+
+    Score = 55% skill overlap + 45% TF-IDF relevance, so both explicit
+    skills and broader wording ("built dashboards for hiring teams") count.
+    """
+    query = (query or "").strip()
+    if not query or not candidates:
+        return []
+
+    query_skills = extract_skills(query)["technical"]
+    documents = [_candidate_text(candidate) for candidate in candidates]
+
+    try:
+        vectorizer = TfidfVectorizer(
+            stop_words="english",
+            ngram_range=(1, 2),
+            sublinear_tf=True,
+            min_df=1,
+        )
+        matrix = vectorizer.fit_transform([query] + documents)
+        similarities = cosine_similarity(matrix[0:1], matrix[1:]).ravel()
+    except ValueError:
+        similarities = [0.0] * len(documents)
+
+    results = []
+    for candidate, similarity in zip(candidates, similarities):
+        resume_text = candidate.get("resume_text") or ""
+        detected = {
+            str(skill).lower() for skill in candidate.get("technical_skills") or []
+        }
+
+        matched = []
+        for skill in query_skills:
+            if skill.lower() in detected or skill_in_text(skill, resume_text):
+                matched.append(skill)
+
+        coverage = len(matched) / len(query_skills) if query_skills else 0.0
+        relevance = min(1.0, float(similarity) * 2.0)
+
+        if query_skills:
+            score = (0.55 * coverage) + (0.45 * relevance)
+        else:
+            score = relevance
+
+        results.append(
+            {
+                **candidate,
+                "search_score": round(score * 100, 1),
+                "skill_coverage": round(coverage * 100, 1),
+                "semantic_similarity": round(float(similarity) * 100, 1),
+                "matched_skills": matched,
+                "missing_skills": [
+                    skill for skill in query_skills if skill not in matched
+                ],
+                "query_skills": query_skills,
+            }
+        )
+
+    results.sort(key=lambda item: item["search_score"], reverse=True)
+    results = [item for item in results if item["search_score"] >= min_score]
+
+    for position, item in enumerate(results[:limit], start=1):
+        item["rank"] = position
+
+    return results[:limit]
+=== D:\TalentIQ\modules\__init__.py ===
+=== D:\TalentIQ\utils\__init__.py ===
+=== D:\TalentIQ\app.py ===
+"""
+TalentIQ - AI-Based Resume Screening & Candidate Ranking System.
+
+Interactive Streamlit dashboard: upload resumes, define job requirements,
+match with NLP + scikit-learn, rank and shortlist candidates automatically.
+"""
+
+import re
+from datetime import datetime
+from html import escape
+from pathlib import Path
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from config import (
+    ALLOWED_EXTENSIONS,
+    APP_NAME,
+    APP_VERSION,
+    MAX_FILE_SIZE_MB,
+    SHORTLIST_THRESHOLD,
+    UPLOAD_FOLDER,
+)
+from database import repository as repo
+from modules.bulk_intake import extract_zip, results_from_csv
+from modules.jd_parser import parse_job_description
+from modules.job_matcher import JobProfile
+from modules.report import build_excel_report
+from modules.screening import rank_results, screen_resumes
+from modules.skills import all_skill_names, extract_skills, find_skill_spans
+from modules.talent_search import search_candidates
+
+# --------------------------------------------------------------------------
+# Page setup
+# --------------------------------------------------------------------------
+
+st.set_page_config(
+    page_title=f"{APP_NAME} | Resume Screening",
+    page_icon="ðŸŽ¯",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+STYLE_PATH = Path(__file__).resolve().parent / "assets" / "style.css"
+if STYLE_PATH.exists():
+    st.markdown(f"<style>{STYLE_PATH.read_text(encoding='utf-8')}</style>",
+                unsafe_allow_html=True)
+
+
+@st.cache_resource(show_spinner=False)
+def ensure_database():
+    return repo.initialise_database()
+
+
+db_ready, db_message = ensure_database()
+
+PAGES = {
+    "Dashboard": "ðŸ“Š  Dashboard",
+    "Screen Resumes": "ðŸ“„  Screen Resumes",
+    "Job Descriptions": "ðŸ’¼  Job Descriptions",
+    "Candidate Rankings": "ðŸ†  Candidate Rankings",
+    "Compare Candidates": "ðŸ”€  Compare Candidates",
+    "Talent Search": "ðŸ”Ž  Talent Search",
+}
+
+COMPONENT_LABELS = {
+    "skills": "Skill match",
+    "keywords": "Keyword match",
+    "semantic": "Semantic similarity",
+    "experience": "Experience fit",
+    "education": "Education fit",
+}
+
+DEMO_JOB = {
+    "title": "AI / ML Engineer",
+    "company": "TalentIQ Demo",
+    "description": (
+        "We are hiring an AI/ML Engineer to build and deploy machine learning "
+        "solutions. The candidate will work on data preprocessing, feature "
+        "engineering, model training and evaluation using Python, Pandas, NumPy "
+        "and Scikit-learn. Experience with NLP, Large Language Models, Flask or "
+        "FastAPI, SQL databases and Streamlit dashboards is a plus. Strong "
+        "problem solving, communication and teamwork skills are required."
+    ),
+    "required_skills": "Python, Machine Learning, NLP, Scikit-learn, Pandas, NumPy, SQL, Streamlit",
+    "min_experience": 0.0,
+    "education": "Bachelor's degree in Computer Science or related field",
+}
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def esc(value):
+    return escape(str(value if value is not None else ""))
+
+
+def html(markup):
+    st.markdown(markup, unsafe_allow_html=True)
+
+
+def goto(page):
+    st.session_state["goto"] = page
+    st.rerun()
+
+
+def fmt_years(value):
+    if value is None:
+        return "Not stated"
+    return f"{float(value):g} yrs"
+
+
+def recommendation_for(score):
+    if score >= 75:
+        return "Strong match"
+    if score >= 60:
+        return "Good match"
+    if score >= 45:
+        return "Potential"
+    return "Not suitable"
+
+
+def safe_filename(name):
+    stem = Path(name).stem
+    suffix = Path(name).suffix.lower()
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem)[:80] or "resume"
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    return f"{stem}_{stamp}{suffix}"
+
+
+def store_upload(uploaded_file):
+    if Path(uploaded_file.name).suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise ValueError("Unsupported format. Upload a PDF or DOCX file.")
+
+    data = uploaded_file.getbuffer()
+    if len(data) > MAX_FILE_SIZE_MB * 1024 * 1024:
+        raise ValueError(f"File exceeds the {MAX_FILE_SIZE_MB} MB limit.")
+
+    UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
+    target = UPLOAD_FOLDER / safe_filename(uploaded_file.name)
+    target.write_bytes(data)
+    return target
+
+
+def page_head(title, subtitle, eyebrow="TALENTIQ"):
+    html(
+        f'<div class="page-head fade-in">'
+        f'<div class="eyebrow">{esc(eyebrow)}</div>'
+        f"<h1>{esc(title)}</h1><p>{esc(subtitle)}</p></div>"
+    )
+
+
+def stat_card(icon, label, value, sub="", tone=""):
+    html(
+        f'<div class="stat-card fade-in">'
+        f'<div class="stat-icon {tone}">{icon}</div><div>'
+        f'<div class="stat-label">{esc(label)}</div>'
+        f'<div class="stat-value">{esc(value)}</div>'
+        f'<div class="stat-sub">{esc(sub)}</div>'
+        f"</div></div>"
+    )
+
+
+def ring_html(score, size=86):
+    score = max(0.0, min(100.0, float(score or 0)))
+    small = size < 72
+    label = "" if small else "<span>match</span>"
+    ring_class = "ring small" if small else "ring"
+    return (
+        f'<div class="{ring_class}" style="--p:{score:.1f};--size:{size}px">'
+        f'<div class="ring-inner"><b>{score:.0f}%</b>{label}</div></div>'
+    )
+
+
+def pills(items, css_class=""):
+    if not items:
+        return '<span class="pill muted">None</span>'
+    return "".join(f'<span class="pill {css_class}">{esc(item)}</span>' for item in items)
+
+
+def highlighted_resume(text, skills):
+    """Resume text as HTML with matched skills highlighted."""
+    text = text or "Resume text not available."
+    spans = find_skill_spans(text, skills or [])
+
+    if not spans:
+        return f'<div class="resume-view">{esc(text)}</div>'
+
+    parts = []
+    cursor = 0
+    for start, end, skill in spans:
+        parts.append(esc(text[cursor:start]))
+        parts.append(f'<mark title="{esc(skill)}">{esc(text[start:end])}</mark>')
+        cursor = end
+    parts.append(esc(text[cursor:]))
+
+    return '<div class="resume-view">' + "".join(parts) + "</div>"
+
+
+def candidate_insights(candidate):
+    """Rule-based strengths and risks shown on the profile."""
+    matched = candidate.get("matched_skills") or []
+    missing = candidate.get("missing_skills") or []
+    total = len(matched) + len(missing)
+    insights = []
+
+    if total:
+        ratio = len(matched) / total
+        if ratio >= 0.75:
+            insights.append(("âœ…", f"Strong requirement coverage â€” {len(matched)} of "
+                             f"{total} required skills matched."))
+        elif ratio >= 0.4:
+            insights.append(("âš–ï¸", f"Partial requirement coverage â€” {len(matched)} of "
+                             f"{total} required skills matched."))
+        else:
+            insights.append(("âš ï¸", f"Limited coverage â€” only {len(matched)} of "
+                             f"{total} required skills matched."))
+
+    if missing:
+        listed = ", ".join(missing[:5])
+        if len(missing) > 5:
+            listed += "â€¦"
+        insights.append(("ðŸ”", f"Skill gaps: {listed}."))
+
+    required_years = float(candidate.get("experience_required") or 0)
+    years = candidate.get("experience_years")
+    if required_years:
+        if years is not None and float(years) >= required_years:
+            insights.append(("ðŸ“ˆ", f"{float(years):g} yrs experience meets the "
+                             f"{required_years:g} yr requirement."))
+        else:
+            insights.append(("ðŸ“‰", f"Below the {required_years:g} yr experience "
+                             f"requirement ({fmt_years(years)})."))
+
+    if candidate.get("degree_required"):
+        insights.append(("ðŸŽ“", f"Degree: {candidate.get('candidate_degree') or 'not detected'}"
+                         f" Â· required: {candidate['degree_required']}."))
+
+    return insights
+
+
+def search_candidate_view(item):
+    """Map a talent-search hit to the profile view used by the dialog."""
+    score = float(item.get("search_score") or 0)
+    coverage = float(item.get("skill_coverage") or 0)
+    semantic = float(item.get("semantic_similarity") or 0)
+
+    return {
+        **item,
+        "match_score": score,
+        "recommendation": recommendation_for(score),
+        "component_scores": {"skills": coverage, "semantic": semantic},
+        "score_breakdown": {
+            "skills": {"score": coverage, "weight": 55},
+            "semantic": {"score": semantic, "weight": 45},
+        },
+        "required_skills": item.get("query_skills") or [],
+    }
+
+
+_SKILL_NAMES = {name.lower() for name in all_skill_names()}
+
+
+def display_name(candidate):
+    """Prefer the parsed name; fall back to the filename when it is a skill."""
+    name = (candidate.get("name") or "").strip()
+    if name and name.lower() not in _SKILL_NAMES:
+        return name
+
+    stem = Path(candidate.get("filename") or "").stem
+    stem = re.sub(r"^\d+[_\-\s]*", "", stem)
+    stem = re.sub(r"[_\-\s]*(19|20)\d{6,8}$", "", stem)
+    words = [
+        word for word in re.split(r"[_\-\s]+", stem)
+        if word and not word.isdigit()
+        and word.lower() not in {"pdf", "docx", "resume", "cv", "final", "updated"}
+    ]
+    if words:
+        return " ".join(words[:2]).title()
+
+    return candidate.get("filename") or "Candidate"
+
+
+def initials(name):
+    parts = [part for part in re.split(r"\s+", str(name or "").strip()) if part]
+    if not parts:
+        return "?"
+    letters = parts[0][0] + (parts[-1][0] if len(parts) > 1 else "")
+    return letters.upper()
+
+
+def candidate_card_html(candidate):
+    name = display_name(candidate)
+    score = float(candidate.get("match_score") or 0)
+    matched = candidate.get("matched_skills") or []
+    missing = candidate.get("missing_skills") or []
+    return (
+        '<div class="cand-card fade-in">'
+        '<div class="cand-top">'
+        f'<div class="avatar">{esc(initials(name))}</div>'
+        "<div>"
+        f'<div class="cand-name">{esc(name)}</div>'
+        f'<div class="cand-role">{esc(candidate.get("predicted_category") or "Unclassified")}'
+        f' Â· {esc(fmt_years(candidate.get("experience_years")))}</div>'
+        "</div>"
+        f'<span class="rank-badge">#{candidate.get("rank", "â€”")}</span>'
+        "</div>"
+        '<div class="cand-score">'
+        f'{ring_html(score, 58)}'
+        f'<div class="cand-stats"><span><b>{len(matched)}</b> skill{"" if len(matched) == 1 else "s"} matched</span>'
+        f'<span><b>{len(missing)}</b> missing</span></div>'
+        "</div>"
+        f'<div class="cand-skills">{pills(matched[:3])}</div>'
+        "</div>"
+    )
+
+
+def empty_state(icon, title, text):
+    html(
+        f'<div class="empty fade-in"><div class="icon">{icon}</div>'
+        f"<h3>{esc(title)}</h3><p>{esc(text)}</p></div>"
+    )
+
+
+def score_bars(component_scores, breakdown):
+    rows = ""
+    for key, label in COMPONENT_LABELS.items():
+        if key not in component_scores:
+            continue
+        value = max(0.0, min(100.0, float(component_scores[key])))
+        weight = (breakdown.get(key) or {}).get("weight", 0)
+        rows += (
+            '<div class="bar-row">'
+            f'<div class="bar-top"><span>{esc(label)}</span><span>{value:.0f}%</span></div>'
+            f'<div class="bar"><i style="width:{value:.1f}%"></i></div>'
+            f'<div class="bar-w">weight {weight:g}%</div>'
+            "</div>"
+        )
+    html(f'<div class="bars">{rows}</div>')
+
+
+# --------------------------------------------------------------------------
+# Data helpers
+# --------------------------------------------------------------------------
+
+def candidate_components(candidate):
+    components = candidate.get("component_scores") or {}
+    if components:
+        return {key: float(value) for key, value in components.items()}
+
+    breakdown = candidate.get("breakdown") or {}
+    return {
+        key: float(value["score"])
+        for key, value in breakdown.items()
+        if isinstance(value, dict) and value.get("score") is not None
+    }
+
+
+def candidate_breakdown(candidate):
+    if candidate.get("score_breakdown"):
+        return candidate["score_breakdown"]
+    return candidate.get("breakdown") or {}
+
+
+def results_frame(results):
+    rows = []
+    for item in results:
+        rows.append(
+            {
+                "Rank": item.get("rank"),
+                "Candidate": display_name(item),
+                "Email": item.get("email") or "â€”",
+                "Match %": float(item.get("match_score") or 0),
+                "Verdict": item.get("recommendation")
+                or recommendation_for(float(item.get("match_score") or 0)),
+                "Shortlisted": bool(item.get("shortlisted")),
+                "Skills": (
+                    f"{len(item.get('matched_skills') or [])}/"
+                    f"{len(item.get('matched_skills') or []) + len(item.get('missing_skills') or [])}"
+                    if (item.get("matched_skills") or item.get("missing_skills"))
+                    else "â€”"
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def export_frame(results):
+    frame = results_frame(results)
+    frame = frame.rename(columns={"Verdict": "Recommendation"})
+    frame["Category"] = [item.get("predicted_category") or "" for item in results]
+    frame["Experience"] = [fmt_years(item.get("experience_years")) for item in results]
+    frame["Matched skills"] = [
+        ", ".join(item.get("matched_skills") or []) for item in results
+    ]
+    frame["Missing skills"] = [
+        ", ".join(item.get("missing_skills") or []) for item in results
+    ]
+    frame["Soft skills"] = [
+        ", ".join(item.get("soft_skills") or []) for item in results
+    ]
+    frame["File"] = [item.get("filename") for item in results]
+    return frame
+
+
+def ranking_table(results):
+    if not results:
+        empty_state("ðŸ”", "No candidates match these filters",
+                    "Loosen the score threshold or clear the search to see more results.")
+        return
+
+    frame = results_frame(results)
+    st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Rank": st.column_config.NumberColumn(width="small"),
+            "Candidate": st.column_config.TextColumn(width="medium"),
+            "Email": st.column_config.TextColumn(width="medium"),
+            "Match %": st.column_config.ProgressColumn(
+                "Match %", min_value=0, max_value=100, format="%.1f%%",
+                width="medium",
+            ),
+            "Verdict": st.column_config.TextColumn(width="small"),
+            "Shortlisted": st.column_config.CheckboxColumn("Shortlisted", width="small"),
+            "Skills": st.column_config.TextColumn("Skills", width="small"),
+        },
+        height=min(560, 46 + 35 * len(frame)),
+    )
+
+
+def style_figure(fig, height=320, legend=False, title=None):
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        height=height,
+        margin=dict(l=8, r=8, t=44 if title else 16, b=8),
+        showlegend=legend,
+        font=dict(family="Inter, Segoe UI, sans-serif", size=12, color="#93A3BC"),
+        title=dict(text=title or "", font=dict(size=14, color="#E8EEF9")),
+        legend=dict(orientation="h", y=-0.15, x=0.5, xanchor="center"),
+    )
+    return fig
+
+
+def radar_figure(candidates):
+    fig = go.Figure()
+    colors = ["#22D3EE", "#8B5CF6", "#34D399", "#FBBF24", "#F472B6"]
+
+    for index, candidate in enumerate(candidates):
+        components = candidate_components(candidate)
+        keys = [key for key in COMPONENT_LABELS if key in components]
+        if len(keys) < 3:
+            continue
+
+        values = [components[key] for key in keys] + [components[keys[0]]]
+        labels = [COMPONENT_LABELS[key] for key in keys] + [COMPONENT_LABELS[keys[0]]]
+
+        fig.add_trace(
+            go.Scatterpolar(
+                r=values,
+                theta=labels,
+                fill="toself",
+                name=display_name(candidate) or "Candidate",
+                line=dict(color=colors[index % len(colors)], width=2),
+                opacity=0.5,
+            )
+        )
+
+    fig.update_layout(
+        polar=dict(
+            bgcolor="rgba(0,0,0,0)",
+            radialaxis=dict(range=[0, 100], showline=False, gridcolor="#223049",
+                            tickfont=dict(size=9, color="#93A3BC")),
+            angularaxis=dict(gridcolor="#223049",
+                             tickfont=dict(size=10, color="#93A3BC")),
+        ),
+        height=380,
+        margin=dict(l=40, r=40, t=20, b=30),
+        paper_bgcolor="rgba(0,0,0,0)",
+        showlegend=True,
+        legend=dict(orientation="h", y=-0.1, x=0.5, xanchor="center"),
+        font=dict(family="Inter, Segoe UI, sans-serif", size=11, color="#93A3BC"),
+    )
+    return fig
+
+
+# --------------------------------------------------------------------------
+# Sidebar
+# --------------------------------------------------------------------------
+
+if "goto" in st.session_state:
+    st.session_state["nav"] = st.session_state.pop("goto")
+
+st.session_state.setdefault("nav", "Dashboard")
+st.session_state.setdefault("results", [])
+st.session_state.setdefault("screened_job_id", None)
+
+status_html = (
+    '<div class="status-pill"><span class="dot"></span>MySQL connected</div>'
+    if db_ready
+    else '<div class="status-pill off"><span class="dot"></span>MySQL offline</div>'
+)
+html(
+    '<div class="topbar-head">'
+    '<div class="brand">'
+    '<div class="brand-mark">T</div>'
+    '<div><div class="brand-name">TalentIQ</div>'
+    '<div class="brand-sub">AI RECRUITMENT SUITE</div></div></div>'
+    + status_html
+    + "</div>"
+)
+if not db_ready:
+    st.caption(db_message)
+
+threshold = int(SHORTLIST_THRESHOLD)
+
+page = st.radio(
+    "Navigation",
+    list(PAGES.keys()),
+    format_func=lambda key: PAGES[key],
+    key="nav",
+    label_visibility="collapsed",
+    horizontal=True,
+)
+html('<div class="topbar-rule"></div>')
+
+stats = repo.dashboard_stats() if db_ready else {
+    "jobs": 0, "candidates": 0, "screenings": 0, "shortlisted": 0, "avg_score": 0.0
+}
+
+
+# --------------------------------------------------------------------------
+# Candidate detail (shared)
+# --------------------------------------------------------------------------
+
+def render_candidate_detail(candidate, allow_shortlist=False):
+    name = display_name(candidate)
+    score = float(candidate.get("match_score") or 0)
+    components = candidate_components(candidate)
+    breakdown = candidate_breakdown(candidate)
+
+    with st.container(border=True):
+        head_left, head_right = st.columns([3, 1])
+        with head_left:
+            st.markdown(f"#### {name}")
+            st.caption(
+                f"{candidate.get('email') or 'No email'} Â· "
+                f"{candidate.get('phone') or 'No phone'} Â· "
+                f"{candidate.get('filename') or ''}"
+            )
+            meta = (
+                f"**Predicted category:** {candidate.get('predicted_category') or 'â€”'}  \n"
+                f"**Experience:** {fmt_years(candidate.get('experience_years'))}  \n"
+                f"**Degree:** {candidate.get('candidate_degree') or 'â€”'}"
+            )
+            st.markdown(meta)
+        with head_right:
+            html(ring_html(score, 108))
+            st.caption(
+                f"{candidate.get('recommendation') or recommendation_for(score)} Â· "
+                f"{'Shortlisted' if candidate.get('shortlisted') else 'Not shortlisted'}"
+            )
+            if allow_shortlist and candidate.get("screening_id"):
+                is_short = bool(candidate.get("shortlisted"))
+                if st.button(
+                    "Remove from shortlist" if is_short else "Shortlist candidate",
+                    type="primary" if not is_short else "secondary",
+                    key=f"toggle_{candidate['screening_id']}",
+                    width="stretch",
+                ):
+                    if repo.set_shortlisted(candidate["screening_id"], not is_short):
+                        st.toast("Shortlist updated")
+                        st.rerun()
+
+        insights = candidate_insights(candidate)
+        if insights:
+            rows = "".join(
+                f'<div class="insight"><span class="i">{icon}</span>'
+                f"<span>{esc(text)}</span></div>"
+                for icon, text in insights
+            )
+            html(f'<div class="insights">{rows}</div>')
+
+        detail_tab, skills_tab, resume_tab = st.tabs(
+            ["Score breakdown", "Skills", "Resume"]
+        )
+
+        with detail_tab:
+            bar_col, radar_col = st.columns([1.15, 1])
+            with bar_col:
+                score_bars(components, breakdown)
+                if candidate.get("required_skills"):
+                    st.caption(
+                        "Required: " + ", ".join(candidate["required_skills"])
+                    )
+            with radar_col:
+                if len([key for key in COMPONENT_LABELS if key in components]) >= 3:
+                    st.plotly_chart(radar_figure([candidate]), width="stretch",
+                                    key=f"radar_{name}_{score}")
+                else:
+                    st.info("Not enough components for a radar view.")
+
+        with skills_tab:
+            st.markdown("**Matched skills**")
+            html(pills(candidate.get("matched_skills")))
+            st.write("")
+            st.markdown("**Missing skills**")
+            html(pills(candidate.get("missing_skills"), "miss"))
+            st.write("")
+            st.markdown("**Technical skills detected**")
+            html(pills(candidate.get("technical_skills")))
+            st.write("")
+            st.markdown("**Soft skills detected**")
+            html(pills(candidate.get("soft_skills"), "soft"))
+
+        with resume_tab:
+            st.caption("Matched required skills are highlighted in green.")
+            html(
+                highlighted_resume(
+                    candidate.get("resume_text"),
+                    candidate.get("matched_skills"),
+                )
+            )
+
+
+@st.dialog("Candidate profile", width="large")
+def show_candidate_dialog(candidate, allow_shortlist=False):
+    render_candidate_detail(candidate, allow_shortlist)
+
+
+def render_cards(candidates, key_prefix, allow_shortlist=False):
+    """Card grid of candidates with a profile dialog per card."""
+    for start in range(0, len(candidates), 3):
+        row = candidates[start:start + 3]
+        columns = st.columns(3)
+
+        for offset, (column, candidate) in enumerate(zip(columns, row)):
+            with column:
+                html(candidate_card_html(candidate))
+                identity = (
+                    candidate.get("screening_id")
+                    or candidate.get("email")
+                    or f"{start + offset}"
+                )
+                if st.button("View profile", key=f"{key_prefix}_card_{identity}",
+                             width="stretch"):
+                    show_candidate_dialog(candidate, allow_shortlist)
+
+        st.write("")
+
+
+# --------------------------------------------------------------------------
+# Dashboard
+# --------------------------------------------------------------------------
+
+def render_dashboard():
+    html(
+        '<div class="hero fade-in">'
+        '<span class="chip">â— <b>AI screening active</b></span>'
+        '<h1>Hire smarter with <span>ranked intelligence.</span></h1>'
+        "<p>Upload resumes, match them against job requirements with NLP and "
+        "scikit-learn, then shortlist the strongest candidates in seconds.</p>"
+        '<div><span class="chip">Python</span><span class="chip">scikit-learn</span>'
+        '<span class="chip">spaCy</span><span class="chip">Streamlit</span>'
+        '<span class="chip">MySQL</span></div></div>'
+    )
+
+    cards = st.columns(4)
+    with cards[0]:
+        stat_card("ðŸ’¼", "Job profiles", stats["jobs"], "Open roles")
+    with cards[1]:
+        stat_card("ðŸ“„", "Resumes screened", stats["screenings"],
+                  f"{stats['candidates']} candidates stored", "sky")
+    with cards[2]:
+        stat_card("âœ…", "Shortlisted", stats["shortlisted"],
+                  f"Threshold {threshold}%", "green")
+    with cards[3]:
+        stat_card("ðŸŽ¯", "Average match", f"{stats['avg_score']:.1f}%",
+                  "Across all screenings", "amber")
+
+    rankings = repo.get_all_rankings() if db_ready else []
+
+    if not rankings:
+        st.write("")
+        with st.container(border=True):
+            st.markdown("#### No screening results yet")
+            st.caption(
+                "Create a job profile, upload resumes, and TalentIQ will rank "
+                "every candidate against the requirements."
+            )
+            if st.button("ï¼‹ Create a job profile", type="primary"):
+                goto("Job Descriptions")
+            html(
+                '<div class="steps">'
+                '<div class="step"><span class="n">1</span><b>Add a job</b>'
+                "<span>Paste the description and required skills.</span></div>"
+                '<div class="step"><span class="n">2</span><b>Upload resumes</b>'
+                "<span>PDF or DOCX files, analysed automatically.</span></div>"
+                '<div class="step"><span class="n">3</span><b>Review the shortlist</b>'
+                "<span>Ranked scores with matched and missing skills.</span></div>"
+                "</div>"
+            )
+        return
+
+    st.write("")
+    chart_left, chart_right = st.columns(2)
+
+    with chart_left:
+        with st.container(border=True):
+            scores = [float(row["match_score"]) for row in rankings]
+            fig = go.Figure(
+                go.Histogram(x=scores, nbinsx=10, marker_color="#8B5CF6")
+            )
+            fig.update_traces(marker_line_width=1, marker_line_color="#0E1626")
+            fig.update_xaxes(title="Match score (%)", showgrid=False,
+                             range=[0, 100])
+            fig.update_yaxes(title="Candidates", showgrid=True,
+                             gridcolor="#1E2A40", zeroline=False)
+            st.plotly_chart(
+                style_figure(fig, height=290, title="Match score distribution"),
+                width="stretch",
+            )
+
+    with chart_right:
+        with st.container(border=True):
+            missing_counts = {}
+            for row in rankings:
+                for skill in row.get("missing_skills") or []:
+                    missing_counts[skill] = missing_counts.get(skill, 0) + 1
+
+            if missing_counts:
+                gap = pd.DataFrame(
+                    sorted(missing_counts.items(), key=lambda item: item[1],
+                           reverse=True)[:8],
+                    columns=["Skill", "Candidates"],
+                )
+                fig = px.bar(
+                    gap.sort_values("Candidates"), x="Candidates", y="Skill",
+                    orientation="h", text="Candidates",
+                )
+                fig.update_traces(marker_color="#22D3EE", textposition="outside")
+                fig.update_xaxes(showgrid=True, gridcolor="#1E2A40",
+                                 zeroline=False, dtick=1)
+                fig.update_yaxes(showgrid=False, title=None)
+                st.plotly_chart(
+                    style_figure(fig, height=290, title="Top skill gaps"),
+                    width="stretch",
+                )
+            else:
+                st.markdown("#### Top skill gaps")
+                st.caption("No missing skills recorded across current screenings.")
+
+    top = sorted(rankings, key=lambda row: float(row["match_score"]), reverse=True)[:3]
+    st.write("")
+    st.markdown('<div class="section-title">Top candidates</div>'
+                '<div class="section-sub">Highest match scores across all open roles</div>',
+                unsafe_allow_html=True)
+
+    columns = st.columns(len(top))
+    medals = ["ðŸ¥‡", "ðŸ¥ˆ", "ðŸ¥‰"]
+    for index, (column, candidate) in enumerate(zip(columns, top)):
+        score = float(candidate.get("match_score") or 0)
+        with column:
+            html(
+                '<div class="podium fade-in">'
+                '<div class="top">'
+                f'<span class="badge-rank">{medals[index]} Rank {index + 1}</span>'
+                f"{ring_html(score, 62)}</div>"
+                f'<div class="name">{esc(display_name(candidate))}</div>'
+                f'<div class="role">{esc(candidate.get("job_title") or "â€”")} Â· '
+                f'{esc(fmt_years(candidate.get("experience_years")))}</div>'
+                f"<div>{pills((candidate.get('matched_skills') or [])[:3])}</div>"
+                "</div>"
+            )
+
+    st.write("")
+    st.markdown('<div class="section-title">Recent screenings</div>'
+                '<div class="section-sub">Latest candidates scored by the engine</div>',
+                unsafe_allow_html=True)
+    recent = rankings[:12]
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Candidate": display_name(row),
+                    "Job": row.get("job_title"),
+                    "Match %": float(row["match_score"]),
+                    "Shortlisted": bool(row["shortlisted"]),
+                    "Screened": str(row.get("created_at") or ""),
+                }
+                for row in recent
+            ]
+        ),
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Match %": st.column_config.ProgressColumn(
+                "Match %", min_value=0, max_value=100, format="%.1f%%"
+            ),
+            "Shortlisted": st.column_config.CheckboxColumn("Shortlisted"),
+        },
+    )
+
+    if st.button("View full rankings â†’", key="dash_rankings"):
+        goto("Candidate Rankings")
+
+
+# --------------------------------------------------------------------------
+# Screening
+# --------------------------------------------------------------------------
+
+def filter_candidates(results, search, status, min_score, sort_key):
+    filtered = []
+    for item in results:
+        score = float(item.get("match_score") or 0)
+        if score < min_score:
+            continue
+        if status == "Shortlisted" and not item.get("shortlisted"):
+            continue
+        if status == "Not shortlisted" and item.get("shortlisted"):
+            continue
+        haystack = " ".join(
+            str(part)
+            for part in [
+                item.get("name"),
+                item.get("email"),
+                item.get("predicted_category"),
+                " ".join(item.get("technical_skills") or []),
+                " ".join(item.get("soft_skills") or []),
+                item.get("filename"),
+            ]
+            if part
+        ).lower()
+        if search and search.lower() not in haystack:
+            continue
+        filtered.append(item)
+
+    if sort_key == "Experience":
+        filtered.sort(key=lambda item: item.get("experience_years") or 0, reverse=True)
+    elif sort_key == "Name":
+        filtered.sort(key=lambda item: (item.get("name") or "").lower())
+    else:
+        filtered.sort(key=lambda item: float(item.get("match_score") or 0), reverse=True)
+
+    return filtered
+
+
+def results_controls(results, key_prefix):
+    filter_cols = st.columns([2, 1.2, 1.2])
+    with filter_cols[0]:
+        search = st.text_input(
+            "Search", placeholder="Search name, email or skillâ€¦",
+            key=f"{key_prefix}_search", label_visibility="collapsed",
+        )
+    with filter_cols[1]:
+        status = st.selectbox(
+            "Status", ["All", "Shortlisted", "Not shortlisted"],
+            key=f"{key_prefix}_status", label_visibility="collapsed",
+        )
+    with filter_cols[2]:
+        sort_key = st.selectbox(
+            "Sort", ["Match score", "Experience", "Name"],
+            key=f"{key_prefix}_sort", label_visibility="collapsed",
+        )
+
+    min_score = st.slider(
+        "Minimum match score", 0, 100, 0, step=5, key=f"{key_prefix}_score"
+    )
+
+    filtered = filter_candidates(results, search, status, min_score, sort_key)
+
+    view_cols = st.columns([3, 1])
+    with view_cols[0]:
+        st.caption(f"Showing {len(filtered)} of {len(results)}")
+    with view_cols[1]:
+        view = st.segmented_control(
+            "View", ["Table", "Cards"], default="Table",
+            key=f"{key_prefix}_view", label_visibility="collapsed",
+        ) or "Table"
+
+    return filtered, view
+
+
+def render_screening():
+    page_head("Screen resumes", "Upload PDF or DOCX resumes and rank them against a "
+              "job profile.", "SCREENING WORKSPACE")
+
+    jobs = repo.list_jobs() if db_ready else []
+    if not jobs:
+        with st.container(border=True):
+            empty_state("ðŸ’¼", "No job profile yet",
+                        "Create a job description first â€” resumes are matched against "
+                        "its skills, experience and education requirements.")
+            if st.button("Create a job profile", type="primary"):
+                goto("Job Descriptions")
+        return
+
+    labels = {
+        f"{job['title']} Â· {job['company'] or 'No company'}": job for job in jobs
+    }
+    selected_label = st.selectbox("Job profile", list(labels.keys()),
+                                  key="screen_job")
+    selected = labels[selected_label]
+    profile = JobProfile.from_row(selected)
+
+    if not profile.required_skills and not profile.description.strip():
+        st.warning(
+            "This job profile has no skills or description yet. Add requirements "
+            "in **Job Descriptions** for meaningful match scores."
+        )
+
+    with st.container(border=True):
+        left, right = st.columns([1.4, 1])
+        with left:
+            html(f'<div class="section-title">{esc(profile.title)}</div>')
+            html(
+                f'<div class="section-sub">{esc(profile.company or "No company")} Â· '
+                f'{len(profile.required_skills)} skills Â· '
+                f'min {esc(fmt_years(profile.min_experience))} Â· '
+                f'{esc(profile.education or "no degree requirement")}</div>'
+            )
+            html(f'<div>{pills(profile.required_skills[:12])}</div>')
+            if profile.description:
+                with st.expander("View full job description"):
+                    st.write(profile.description)
+        with right:
+            uploaded_files = st.file_uploader(
+                "Upload resumes", type=["pdf", "docx", "zip", "csv"],
+                accept_multiple_files=True,
+                help=f"PDF/DOCX up to {MAX_FILE_SIZE_MB} MB each Â· a ZIP of resumes "
+                     "Â· or a CSV of candidates (name, email, skills, experience, "
+                     "education, summary)",
+            )
+            use_classifier = st.toggle("Use ML category classifier", value=True)
+            run = st.button("âš¡  Analyse & rank candidates", type="primary",
+                            disabled=not uploaded_files, width="stretch")
+
+    if run and uploaded_files:
+        paths, store_errors, csv_results = [], [], []
+        for uploaded in uploaded_files:
+            suffix = Path(uploaded.name).suffix.lower()
+            try:
+                if suffix == ".zip":
+                    extracted, zip_errors = extract_zip(
+                        uploaded, UPLOAD_FOLDER, MAX_FILE_SIZE_MB * 1024 * 1024
+                    )
+                    paths.extend(extracted)
+                    store_errors.extend(zip_errors)
+                elif suffix == ".csv":
+                    rows, csv_errors = results_from_csv(
+                        uploaded, profile, shortlist_threshold=threshold
+                    )
+                    csv_results.extend(rows)
+                    store_errors.extend(csv_errors)
+                else:
+                    paths.append(store_upload(uploaded))
+            except ValueError as error:
+                store_errors.append({"filename": uploaded.name, "error": str(error)})
+
+        screen_errors = []
+        results = []
+        if paths:
+            progress = st.progress(0.0, text="Screening resumesâ€¦")
+
+            def update_progress(fraction, index, total):
+                progress.progress(min(1.0, fraction),
+                                  text=f"Screening resumesâ€¦ {index}/{total}")
+
+            results, screen_errors = screen_resumes(
+                paths, profile, shortlist_threshold=threshold,
+                classify=use_classifier, progress_callback=update_progress,
+            )
+            progress.empty()
+
+        results = rank_results(results + csv_results, shortlist_threshold=threshold)
+
+        saved = 0
+        if results and db_ready:
+            for result in results:
+                if repo.save_screening_result(profile.job_id, result):
+                    saved += 1
+
+        st.session_state.results = results
+        st.session_state.screened_job_id = profile.job_id
+
+        errors = store_errors + screen_errors
+        if errors:
+            st.warning(f"{len(errors)} file(s) could not be processed.")
+            with st.expander("Show details"):
+                for error in errors:
+                    st.error(f"{error['filename']}: {error['error']}")
+
+        if results:
+            st.toast(f"Analysed {len(results)} resumes for {profile.title}")
+            if saved:
+                st.caption(f"{saved} result(s) saved to MySQL.")
+
+    results = st.session_state.results
+    if not results:
+        return
+
+    st.write("")
+    result_job = next(
+        (job for job in jobs if job["job_id"] == st.session_state.screened_job_id), None
+    )
+    if result_job:
+        html('<div class="section-title">Screening results Â· '
+             f'{esc(result_job["title"])}</div>'
+             f'<div class="section-sub">Threshold {threshold}% Â· '
+             f'{len(results)} resumes analysed</div>')
+
+    summary = st.columns(4)
+    scores = [float(item["match_score"]) for item in results]
+    with summary[0]:
+        stat_card("ðŸ“„", "Analysed", len(results), "Resumes processed")
+    with summary[1]:
+        stat_card("âœ…", "Shortlisted",
+                  sum(1 for item in results if item["shortlisted"]),
+                  f"At or above {threshold}%", "green")
+    with summary[2]:
+        stat_card("ðŸ“ˆ", "Average score", f"{sum(scores) / len(scores):.1f}%",
+                  "Across this batch", "sky")
+    with summary[3]:
+        stat_card("ðŸ…", "Top score", f"{max(scores):.1f}%",
+                  "Best candidate", "amber")
+
+    st.write("")
+    top = sorted(results, key=lambda item: float(item["match_score"]), reverse=True)[:3]
+    columns = st.columns(len(top))
+    medals = ["ðŸ¥‡", "ðŸ¥ˆ", "ðŸ¥‰"]
+    for index, (column, candidate) in enumerate(zip(columns, top)):
+        with column:
+            html(
+                '<div class="podium fade-in"><div class="top">'
+                f'<span class="badge-rank">{medals[index]} Rank {index + 1}</span>'
+                f'{ring_html(float(candidate["match_score"]), 62)}</div>'
+                f'<div class="name">{esc(display_name(candidate))}</div>'
+                f'<div class="role">{esc(candidate.get("predicted_category") or "Unclassified")}'
+                f' Â· {esc(fmt_years(candidate.get("experience_years")))}</div>'
+                f'<div>{pills((candidate.get("matched_skills") or [])[:3])}</div></div>'
+            )
+
+    st.write("")
+    filtered, view = results_controls(results, "screen")
+    if view == "Cards":
+        render_cards(filtered, "screen")
+    else:
+        ranking_table(filtered)
+
+    st.download_button(
+        "â¬‡ï¸  Export results as CSV",
+        data=export_frame(filtered).to_csv(index=False).encode("utf-8"),
+        file_name="talentiq_screening_results.csv",
+        mime="text/csv",
+    )
+    st.download_button(
+        "ðŸ“Š  Export shortlist report (.xlsx)",
+        data=build_excel_report(result_job or selected, filtered, threshold),
+        file_name=f"talentiq_report_{profile.job_id}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    if filtered and view == "Table":
+        st.write("")
+        browser_col, compare_col = st.columns([1.6, 1])
+
+        with browser_col:
+            st.markdown('<div class="section-title">Candidate profile</div>',
+                        unsafe_allow_html=True)
+            options = {
+                f"#{item.get('rank', 'â€”')} Â· {item.get('name') or item.get('filename')}"
+                f" Â· {float(item['match_score']):.1f}%": item
+                for item in filtered
+            }
+            picked = st.selectbox("Inspect candidate", list(options.keys()),
+                                  key="screen_detail")
+            render_candidate_detail(options[picked])
+
+        with compare_col:
+            st.markdown('<div class="section-title">Compare candidates</div>'
+                        '<div class="section-sub">Overlay up to three score profiles</div>',
+                        unsafe_allow_html=True)
+            names = {
+                f"{item.get('name') or item.get('filename')} Â· "
+                f"{float(item['match_score']):.0f}%": item
+                for item in filtered
+            }
+            chosen = st.multiselect("Select candidates", list(names.keys())[:15],
+                                    max_selections=3, label_visibility="collapsed")
+            if len(chosen) >= 2:
+                st.plotly_chart(
+                    radar_figure([names[name] for name in chosen]),
+                    width="stretch",
+                )
+            else:
+                st.info("Select two or three candidates to compare their score profiles.")
+
+
+# --------------------------------------------------------------------------
+# Jobs
+# --------------------------------------------------------------------------
+
+def render_jobs():
+    page_head("Job descriptions", "Define the skills, experience and education "
+              "every resume is scored against.", "REQUIREMENTS")
+
+    if st.button("âœ¨ Load example AI/ML job"):
+        for key in ("job_title", "job_company", "job_description", "job_skills",
+                    "job_experience", "job_education"):
+            st.session_state.pop(key, None)
+        st.session_state["job_title"] = DEMO_JOB["title"]
+        st.session_state["job_company"] = DEMO_JOB["company"]
+        st.session_state["job_description"] = DEMO_JOB["description"]
+        st.session_state["job_skills"] = DEMO_JOB["required_skills"]
+        st.session_state["job_experience"] = DEMO_JOB["min_experience"]
+        st.session_state["job_education"] = DEMO_JOB["education"]
+        st.rerun()
+
+    with st.container(border=True):
+        st.markdown("#### Autofill from a job description")
+        st.caption("Paste a posting and TalentIQ fills the title, skills, minimum "
+                   "experience and education for you.")
+        jd_text = st.text_area(
+            "Job description to parse", key="jd_autofill_text", height=110,
+            label_visibility="collapsed",
+            placeholder="Paste the full job description hereâ€¦",
+        )
+        if st.button("âœ¨ Autofill fields", disabled=not jd_text.strip()):
+            parsed = parse_job_description(jd_text)
+            filled = []
+            if parsed["title"]:
+                st.session_state["job_title"] = parsed["title"]
+                filled.append("title")
+            if parsed["company"]:
+                st.session_state["job_company"] = parsed["company"]
+                filled.append("company")
+            st.session_state["job_description"] = parsed["description"]
+            if parsed["required_skills"]:
+                st.session_state["job_skills"] = ", ".join(parsed["required_skills"])
+                filled.append(f"{len(parsed['required_skills'])} skills")
+            if parsed["min_experience"]:
+                st.session_state["job_experience"] = parsed["min_experience"]
+                filled.append("experience")
+            if parsed["education"]:
+                st.session_state["job_education"] = parsed["education"]
+                filled.append("education")
+            if filled:
+                st.toast("Detected: " + ", ".join(filled))
+            else:
+                st.toast("Nothing detected â€” fill the fields manually.")
+            st.rerun()
+
+    form_col, list_col = st.columns([1.15, 1])
+
+    with form_col:
+        with st.container(border=True):
+            st.markdown("#### New job profile")
+            st.caption("Required skills are auto-detected from the description "
+                       "when left blank.")
+
+            with st.form("job_form"):
+                title = st.text_input("Job title *", key="job_title",
+                                      placeholder="e.g. Data Scientist")
+                company = st.text_input("Company", key="job_company",
+                                        placeholder="e.g. Acme Labs")
+                description = st.text_area(
+                    "Job description *", height=190, key="job_description",
+                    placeholder="Paste the responsibilities and requirementsâ€¦",
+                )
+                required_skills = st.text_input(
+                    "Required skills", key="job_skills",
+                    placeholder="Python, SQL, Machine Learning",
+                )
+                row = st.columns(2)
+                with row[0]:
+                    experience = st.number_input(
+                        "Min. experience (years)", min_value=0.0, max_value=40.0,
+                        step=1.0, key="job_experience",
+                    )
+                with row[1]:
+                    education = st.text_input(
+                        "Education", key="job_education",
+                        placeholder="Bachelor's in CS",
+                    )
+                submitted = st.form_submit_button(
+                    "Save job profile", type="primary", width="stretch"
+                )
+
+        if submitted:
+            if not title.strip() or not description.strip():
+                st.error("Job title and description are required.")
+            else:
+                skills_value = required_skills.strip()
+                auto = ""
+                if not skills_value:
+                    inferred = extract_skills(description)["technical"]
+                    skills_value = ", ".join(inferred[:15])
+                    auto = skills_value
+
+                job_id = repo.add_job(
+                    title=title.strip(),
+                    company=company.strip(),
+                    description=description.strip(),
+                    required_skills=skills_value,
+                    min_experience=experience,
+                    education=education.strip(),
+                )
+
+                if job_id:
+                    st.toast("Job profile saved")
+                    if auto:
+                        st.caption("Auto-detected skills: " + (auto or "none found"))
+                    st.rerun()
+                else:
+                    st.error("Could not save the job. Check the MySQL connection.")
+
+    with list_col:
+        jobs = repo.list_jobs() if db_ready else []
+        st.markdown(f'<div class="section-title">Saved profiles '
+                    f'<span class="pill muted">{len(jobs)}</span></div>'
+                    '<div class="section-sub">Available for screening against new resumes</div>',
+                    unsafe_allow_html=True)
+
+        if not jobs:
+            empty_state("ðŸ—‚ï¸", "No job profiles yet",
+                        "Add your first role with the form on the left.")
+        else:
+            for job in jobs:
+                html(
+                    f'<div class="job-card fade-in">'
+                    f'<h4>{esc(job["title"])}</h4>'
+                    f'<div class="job-meta">{esc(job["company"] or "No company")} Â· '
+                    f'{len(job["required_skills"])} skills Â· '
+                    f'min {esc(fmt_years(job["min_experience"]))}</div>'
+                    f"<div>{pills(job['required_skills'][:6])}</div></div>"
+                )
+
+            st.write("")
+            with st.expander("Delete a job profile"):
+                delete_labels = {
+                    f"{job['title']} Â· {job['company'] or 'No company'}": job["job_id"]
+                    for job in jobs
+                }
+                target = st.selectbox("Job", list(delete_labels.keys()),
+                                      key="delete_job_target")
+                st.caption("Deleting a job also removes its screening results.")
+                if st.button("Delete permanently", key="delete_job_button"):
+                    if repo.delete_job(delete_labels[target]):
+                        st.toast("Job profile deleted")
+                        st.rerun()
+                    else:
+                        st.error("Could not delete the job.")
+
+
+# --------------------------------------------------------------------------
+# Rankings
+# --------------------------------------------------------------------------
+
+def render_rankings():
+    page_head("Candidate rankings", "Every screened candidate, ranked by match score "
+              "with an automatic shortlist.", "TALENT PIPELINE")
+
+    jobs = repo.list_jobs() if db_ready else []
+    if not jobs:
+        with st.container(border=True):
+            empty_state("ðŸ†", "Nothing ranked yet",
+                        "Create a job profile and screen resumes to build a ranked "
+                        "shortlist here.")
+            if st.button("Get started", type="primary"):
+                goto("Job Descriptions")
+        return
+
+    labels = {f"{job['title']} Â· {job['company'] or 'No company'}": job for job in jobs}
+    selector_col, spacer = st.columns([1.4, 1])
+    with selector_col:
+        chosen_label = st.selectbox("Job profile", list(labels.keys()),
+                                    key="ranking_job")
+    job = labels[chosen_label]
+    rankings = repo.get_rankings(job["job_id"])
+
+    if not rankings:
+        with st.container(border=True):
+            empty_state("ðŸ“­", "No candidates for this role",
+                        "Screen resumes against this job profile to populate the "
+                        "ranking.")
+            if st.button("Screen resumes", type="primary"):
+                st.session_state["screen_job"] = chosen_label
+                goto("Screen Resumes")
+        return
+
+    shortlisted = sum(1 for row in rankings if row["shortlisted"])
+    average = sum(float(row["match_score"]) for row in rankings) / len(rankings)
+
+    summary = st.columns(4)
+    with summary[0]:
+        stat_card("ðŸ“„", "Screened", len(rankings), "Candidates ranked")
+    with summary[1]:
+        stat_card("âœ…", "Shortlisted", shortlisted,
+                  f"Threshold {threshold}%", "green")
+    with summary[2]:
+        stat_card("ðŸ“ˆ", "Average match", f"{average:.1f}%", "For this role", "sky")
+    with summary[3]:
+        stat_card("ðŸ…", "Top score", f"{float(rankings[0]['match_score']):.1f}%",
+                  display_name(rankings[0]), "amber")
+
+    st.write("")
+    filtered, view = results_controls(rankings, "rank")
+
+    if filtered:
+        st.download_button(
+            "â¬‡ï¸  Export rankings as CSV",
+            data=export_frame(filtered).to_csv(index=False).encode("utf-8"),
+            file_name=f"talentiq_rankings_{job['job_id']}.csv",
+            mime="text/csv",
+        )
+        st.download_button(
+            "ðŸ“Š  Export shortlist report (.xlsx)",
+            data=build_excel_report(job, filtered, threshold),
+            file_name=f"talentiq_report_{job['job_id']}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    if view == "Cards":
+        render_cards(filtered, "rank", allow_shortlist=True)
+        return
+
+    ranking_table(filtered)
+
+    if not filtered:
+        return
+
+    st.write("")
+    st.markdown('<div class="section-title">Candidate profile</div>',
+                unsafe_allow_html=True)
+    options = {
+        f"#{row.get('rank', 'â€”')} Â· {row.get('name') or row.get('filename')}"
+        f" Â· {float(row['match_score']):.1f}%": row
+        for row in filtered
+    }
+    picked = st.selectbox("Inspect candidate", list(options.keys()),
+                          key="ranking_detail")
+    render_candidate_detail(options[picked], allow_shortlist=True)
+
+
+# --------------------------------------------------------------------------
+# Talent search
+# --------------------------------------------------------------------------
+
+def render_talent_search():
+    page_head(
+        "Talent search",
+        "Query your whole candidate pool in plain language â€” skill overlap "
+        "combined with TF-IDF relevance.",
+        "CANDIDATE POOL",
+    )
+
+    candidates = repo.list_candidates(500) if db_ready else []
+    if not candidates:
+        with st.container(border=True):
+            empty_state("ðŸ”Ž", "No candidates to search yet",
+                        "Screen a few resumes first â€” every stored candidate becomes "
+                        "searchable here.")
+        return
+
+    with st.container(border=True):
+        query = st.text_input(
+            "Search the talent pool",
+            key="talent_query",
+            placeholder="e.g. python nlp with flask and data visualization",
+            label_visibility="collapsed",
+        )
+        st.caption(
+            "Try: â€œpython machine learningâ€ Â· â€œnlp transformersâ€ Â· â€œsql dashboardsâ€ "
+            "Â· â€œflask rest apiâ€"
+        )
+
+    if not query.strip():
+        html(
+            '<div class="search-hint">Type a query to rank all '
+            f"{len(candidates)} stored candidates by relevance.</div>"
+        )
+        return
+
+    filter_cols = st.columns([2, 1])
+    with filter_cols[0]:
+        min_score = st.slider("Minimum relevance", 0, 100, 0, step=5,
+                              key="talent_min")
+    with filter_cols[1]:
+        limit = st.selectbox("Max results", [12, 24, 50], key="talent_limit")
+
+    results = search_candidates(query, candidates, limit=limit,
+                                min_score=min_score)
+
+    if not results:
+        empty_state("ðŸ¤·", "No candidates matched",
+                    "Try broader terms or lower the relevance threshold.")
+        return
+
+    st.caption(
+        f"{len(results)} candidate(s) matched Â· ranked by skill overlap and "
+        "TF-IDF relevance"
+    )
+    render_cards([search_candidate_view(item) for item in results], "talent")
+
+
+# --------------------------------------------------------------------------
+# Compare candidates
+# --------------------------------------------------------------------------
+
+def render_compare():
+    page_head(
+        "Compare candidates",
+        "Put two to four candidates side by side â€” scores, requirement coverage "
+        "and gaps.",
+        "SHORTLIST DECISIONS",
+    )
+
+    jobs = repo.list_jobs() if db_ready else []
+    if not jobs:
+        with st.container(border=True):
+            empty_state("ðŸ”€", "Nothing to compare yet",
+                        "Create a job profile and screen resumes first.")
+            if st.button("Create a job profile", type="primary"):
+                goto("Job Descriptions")
+        return
+
+    labels = {
+        f"{job['title']} Â· {job['company'] or 'No company'}": job for job in jobs
+    }
+    selected_label = st.selectbox("Job profile", list(labels.keys()),
+                                  key="compare_job")
+    job = labels[selected_label]
+    rankings = repo.get_rankings(job["job_id"])
+
+    if not rankings:
+        with st.container(border=True):
+            empty_state("ðŸ“­", "No candidates for this role",
+                        "Screen resumes against this job profile to compare them.")
+            if st.button("Screen resumes", type="primary"):
+                st.session_state["screen_job"] = selected_label
+                goto("Screen Resumes")
+        return
+
+    options = {
+        f"{display_name(row)} Â· {float(row['match_score']):.1f}%": row
+        for row in rankings
+    }
+    default_labels = list(options.keys())[:min(3, len(options))]
+    chosen = st.multiselect(
+        "Candidates to compare", list(options.keys()), default=default_labels,
+        max_selections=4, key="compare_pick",
+    )
+    picked = [options[label] for label in chosen]
+
+    if len(picked) < 2:
+        st.info("Select at least two candidates to compare them.")
+        return
+
+    table = pd.DataFrame([
+        {
+            "Candidate": display_name(row),
+            "Match %": float(row["match_score"]),
+            "Verdict": row.get("recommendation") or "",
+            "Experience": fmt_years(row.get("experience_years")),
+            "Skills matched": len(row.get("matched_skills") or []),
+            "Missing skills": len(row.get("missing_skills") or []),
+            "Shortlisted": "Yes" if row.get("shortlisted") else "No",
+        }
+        for row in picked
+    ])
+    st.dataframe(
+        table, hide_index=True, width="stretch",
+        column_config={
+            "Match %": st.column_config.ProgressColumn(
+                "Match %", min_value=0, max_value=100, format="%.1f%%"
+            )
+        },
+    )
+
+    radar_col, coverage_col = st.columns([1.05, 1])
+    with radar_col:
+        with st.container(border=True):
+            st.plotly_chart(radar_figure(picked), width="stretch")
+
+    with coverage_col:
+        with st.container(border=True):
+            st.markdown('<div class="section-title">Requirement coverage</div>'
+                        '<div class="section-sub">Who matches each required skill</div>',
+                        unsafe_allow_html=True)
+            required = job.get("required_skills") or []
+            if not required:
+                st.caption("This job has no required skills recorded.")
+            else:
+                matrix = pd.DataFrame({
+                    "Requirement": required,
+                    **{
+                        display_name(row): [
+                            "âœ…" if any(
+                                skill.lower() == req.lower()
+                                for skill in (row.get("matched_skills") or [])
+                            ) else "â€”"
+                            for req in required
+                        ]
+                        for row in picked
+                    },
+                })
+                st.dataframe(matrix, hide_index=True, width="stretch", height=330)
+
+
+# # --------------------------------------------------------------------------
+# # Screening history
+# # --------------------------------------------------------------------------
+
+# def rerun_screening(job_id):
+#     """Re-score the stored resumes of a job and record a new batch."""
+#     job = repo.get_job(job_id)
+#     if not job:
+#         st.error("That job profile no longer exists.")
+#         return
+
+#     files = []
+#     for row in repo.resume_files_for_job(job_id):
+#         name = row.get("resume_path") or row.get("resume_filename") or ""
+#         if not name:
+#             continue
+#         path = Path(name)
+#         if not path.is_absolute():
+#             path = UPLOAD_FOLDER / path.name
+#         if path.exists() and path.suffix.lower() in ALLOWED_EXTENSIONS:
+#             files.append(path)
+
+#     if not files:
+#         st.warning(
+#             "The original resume files for this run are no longer in the uploads "
+#             "folder. Upload them again from Screen Resumes."
+#         )
+#         return
+
+#     profile = JobProfile.from_row(job)
+#     with st.spinner(f"Re-screening {len(files)} resume(s)â€¦"):
+#         results, errors = screen_resumes(
+#             files, profile, shortlist_threshold=threshold
+#         )
+#         saved = 0
+#         for result in results:
+#             if repo.save_screening_result(job_id, result):
+#                 saved += 1
+#         if saved:
+#             repo.record_screening_batch(job_id, results)
+
+#     st.session_state.results = results
+#     st.session_state.screened_job_id = job_id
+
+#     if errors:
+#         st.warning(f"{len(errors)} file(s) could not be re-screened.")
+#     st.toast(f"Re-screen finished Â· {len(results)} candidate(s) rescored")
+#     st.rerun()
+
+
+# def render_history():
+#     page_head(
+#         "Screening history",
+#         "Every screening run with its score summary â€” open the ranking or "
+#         "re-run it.",
+#         "AUDIT TRAIL",
+#     )
+
+#     batches = repo.list_screening_batches(60) if db_ready else []
+#     if not batches:
+#         with st.container(border=True):
+#             empty_state("ðŸ—‚ï¸", "No screening runs yet",
+#                         "Screen resumes once and every run will be listed here "
+#                         "with its score summary.")
+#             if st.button("Screen resumes", type="primary"):
+#                 goto("Screen Resumes")
+#         return
+
+#     jobs = {job["job_id"]: job for job in repo.list_jobs()}
+
+#     for batch in batches:
+#         job = jobs.get(batch["job_id"])
+#         with st.container(border=True):
+#             info_col, stats_col, action_col = st.columns(
+#                 [2.1, 2.3, 1.3], vertical_alignment="center"
+#             )
+#             with info_col:
+#                 html(
+#                     f'<div class="section-title">{esc(batch["title"])}</div>'
+#                     f'<div class="section-sub">{esc(batch["company"] or "No company")}'
+#                     f' Â· {esc(batch["created_at"])}</div>'
+#                 )
+#             with stats_col:
+#                 html(
+#                     '<div class="topbar-head">'
+#                     + pills([
+#                         f'{batch["file_count"]} candidate'
+#                         f'{"" if batch["file_count"] == 1 else "s"}',
+#                         f'Avg {batch["avg_score"]:.0f}%',
+#                         f'Top {batch["top_score"]:.0f}%',
+#                         f'{batch["shortlisted"]} shortlisted',
+#                     ])
+#                     + "</div>"
+#                 )
+#             with action_col:
+#                 if st.button("Open rankings", key=f"hist_open_{batch['batch_id']}",
+#                              width="stretch"):
+#                     if job:
+#                         st.session_state["ranking_job"] = (
+#                             f"{job['title']} Â· {job['company'] or 'No company'}"
+#                         )
+#                     goto("Candidate Rankings")
+#                 if st.button("Re-run screening", key=f"hist_rerun_{batch['batch_id']}",
+#                              width="stretch"):
+#                     rerun_screening(batch["job_id"])
+
+
+# --------------------------------------------------------------------------
+# Router
+# --------------------------------------------------------------------------
+
+if not db_ready:
+    st.warning(f"MySQL is not connected â€” data cannot be saved. {db_message}")
+
+if page == "Dashboard":
+    render_dashboard()
+elif page == "Screen Resumes":
+    render_screening()
+elif page == "Job Descriptions":
+    render_jobs()
+elif page == "Candidate Rankings":
+    render_rankings()
+elif page == "Compare Candidates":
+    render_compare()
+elif page == "Talent Search":
+    render_talent_search()
+
+html(
+    '<div class="footer">TalentIQ Â· AI resume screening & candidate ranking Â· '
+    f"v{APP_VERSION} Â· Python Â· scikit-learn Â· spaCy Â· Streamlit Â· MySQL</div>"
+)
+=== D:\TalentIQ\config.py ===
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+APP_NAME = os.getenv("APP_NAME", "TalentIQ")
+APP_VERSION = os.getenv("APP_VERSION", "1.0.0")
+
+DB_CONFIG = {
+    "host": os.getenv("DB_HOST", "localhost"),
+    "port": int(os.getenv("DB_PORT", "3306")),
+    "user": os.getenv("DB_USER", "root"),
+    "password": os.getenv("DB_PASSWORD", ""),
+    "database": os.getenv("DB_NAME", "talentiq_db"),
+}
+
+UPLOAD_FOLDER = BASE_DIR / os.getenv("UPLOAD_FOLDER", "uploads")
+MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "10"))
+ALLOWED_EXTENSIONS = {".pdf", ".docx"}
+
+# Flask API
+API_HOST = os.getenv("API_HOST", "127.0.0.1")
+API_PORT = int(os.getenv("API_PORT", "5000"))
+
+UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
+
+# Candidate scoring
+SHORTLIST_THRESHOLD = float(os.getenv("SHORTLIST_THRESHOLD", "60"))
+
+SCORE_WEIGHTS = {
+    "skills": 0.50,
+    "keywords": 0.20,
+    "semantic": 0.10,
+    "experience": 0.12,
+    "education": 0.08,
+}

@@ -7,6 +7,7 @@ job matching and candidate ranking.
 
 from config import SHORTLIST_THRESHOLD
 from modules.classifier import classify_resume
+from modules.interview_prep import generate_interview_questions
 from modules.job_matcher import score_candidate
 from modules.resume_parser import parse_resume
 from modules.skills import extract_skills
@@ -45,7 +46,11 @@ def analyse_resume(file_path, job_profile, classify=True, shortlist_threshold=No
         shortlist_threshold=shortlist_threshold,
     )
 
-    return {**candidate, **scored}
+    combined = {**candidate, **scored}
+    combined["interview_questions"] = generate_interview_questions(
+        combined, job_title=getattr(job_profile, "title", "")
+    )
+    return combined
 
 
 def rank_results(results, shortlist_threshold=None):

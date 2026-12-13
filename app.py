@@ -25,6 +25,17 @@ from config import (
 )
 from database import repository as repo
 from modules.bulk_intake import extract_zip, results_from_csv
+from modules.email_invite import (
+    INVITE_THRESHOLD,
+    build_interview_invite,
+    build_mailto_link,
+    send_interview_invite_email,
+)
+from modules.interview_prep import (
+    chat_jd_copilot,
+    generate_interview_questions,
+    generate_jd_questions,
+)
 from modules.jd_parser import parse_job_description
 from modules.job_matcher import JobProfile
 from modules.report import build_excel_report
@@ -63,6 +74,7 @@ PAGES = {
     "Candidate Rankings": "🏆  Candidate Rankings",
     "Compare Candidates": "🔀  Compare Candidates",
     "Talent Search": "🔎  Talent Search",
+    "HR Question Studio": "💬  HR Question Studio",
 }
 
 COMPONENT_LABELS = {
@@ -578,6 +590,77 @@ def render_candidate_detail(candidate, allow_shortlist=False):
                         st.toast("Shortlist updated")
                         st.rerun()
 
+        # Interview Invitation Box for Candidates > 60%
+        if score > INVITE_THRESHOLD:
+            cand_email = (candidate.get("email") or "").strip()
+            cand_id = str(
+                candidate.get("screening_id")
+                or cand_email
+                or candidate.get("filename")
+                or name
+            )
+            sent_flag_key = f"invite_sent_{cand_id}"
+
+            st.success(
+                f"✅ Qualified for Interview ({score:.1f}% > {INVITE_THRESHOLD:.0f}% threshold)"
+            )
+            with st.expander(
+                "✉️ Send Interview Invitation",
+                expanded=not st.session_state.get(sent_flag_key, False),
+            ):
+                inv_cols = st.columns(3)
+                with inv_cols[0]:
+                    recipient_email = st.text_input(
+                        "Candidate Email",
+                        value=cand_email,
+                        key=f"inv_email_{cand_id}",
+                        placeholder="candidate@email.com",
+                    )
+                with inv_cols[1]:
+                    interview_date = st.text_input(
+                        "Proposed Date / Window",
+                        value="Next Tuesday or Wednesday, 11:00 AM",
+                        key=f"inv_date_{cand_id}",
+                    )
+                with inv_cols[2]:
+                    interview_mode = st.selectbox(
+                        "Interview Mode",
+                        ["Google Meet / Video Call", "In-Person Office Round", "Phone Screen"],
+                        key=f"inv_mode_{cand_id}",
+                    )
+
+                invite_candidate = {**candidate, "name": name, "final_score": score}
+                subj, body = build_interview_invite(
+                    invite_candidate,
+                    job_title=candidate.get("job_title") or "",
+                    interview_date=interview_date,
+                    interview_mode=interview_mode,
+                )
+                edited_subj = st.text_input("Subject", value=subj, key=f"inv_subj_{cand_id}")
+                edited_body = st.text_area(
+                    "Email Message", value=body, height=170, key=f"inv_body_{cand_id}"
+                )
+
+                btn_cols = st.columns([1, 1])
+                with btn_cols[0]:
+                    if st.button(
+                        "📨 Send Invitation Now",
+                        type="primary",
+                        key=f"inv_send_{cand_id}",
+                        width="stretch",
+                    ):
+                        ok, info_msg = send_interview_invite_email(
+                            recipient_email, edited_subj, edited_body
+                        )
+                        if ok:
+                            st.session_state[sent_flag_key] = True
+                            st.success(info_msg)
+                        else:
+                            st.warning(info_msg)
+                with btn_cols[1]:
+                    mailto_url = build_mailto_link(recipient_email, edited_subj, edited_body)
+                    st.link_button("🌐 Open in Default Mail App", mailto_url, width="stretch")
+
         insights = candidate_insights(candidate)
         if insights:
             rows = "".join(
@@ -587,8 +670,8 @@ def render_candidate_detail(candidate, allow_shortlist=False):
             )
             html(f'<div class="insights">{rows}</div>')
 
-        detail_tab, skills_tab, resume_tab = st.tabs(
-            ["Score breakdown", "Skills", "Resume"]
+        detail_tab, skills_tab, interview_tab, resume_tab = st.tabs(
+            ["Score breakdown", "Skills", "Interview prep", "Resume"]
         )
 
         with detail_tab:
@@ -618,6 +701,16 @@ def render_candidate_detail(candidate, allow_shortlist=False):
             st.write("")
             st.markdown("**Soft skills detected**")
             html(pills(candidate.get("soft_skills"), "soft"))
+
+        with interview_tab:
+            st.caption("Tailored questions generated from skill gaps and resume projects.")
+            questions = candidate.get("interview_questions") or generate_interview_questions(
+                candidate, job_title=candidate.get("job_title") or ""
+            )
+            for idx, item in enumerate(questions, start=1):
+                with st.container(border=True):
+                    st.markdown(f"**Q{idx}. [{item['type']}] — {item['topic']}**")
+                    st.write(item["question"])
 
         with resume_tab:
             st.caption("Matched required skills are highlighted in green.")
@@ -1009,11 +1102,38 @@ def render_screening():
     result_job = next(
         (job for job in jobs if job["job_id"] == st.session_state.screened_job_id), None
     )
+    active_job_title = (result_job or selected).get("title") or profile.title
     if result_job:
         html('<div class="section-title">Screening results · '
              f'{esc(result_job["title"])}</div>'
              f'<div class="section-sub">Threshold {threshold}% · '
              f'{len(results)} resumes analysed</div>')
+
+    # Bulk Auto-Invite for Candidates > 60%
+    qualified = [
+        c for c in results
+        if float(c.get("match_score") or 0) > INVITE_THRESHOLD and c.get("email")
+    ]
+    if qualified:
+        if st.button(
+            f"📨 Auto-Send Interview Invites to All {len(qualified)} Qualified Candidates (>{INVITE_THRESHOLD:.0f}%)",
+            type="primary",
+            key="bulk_invite_btn",
+        ):
+            sent_count = 0
+            invite_errors = []
+            for cand in qualified:
+                invite_cand = {**cand, "name": display_name(cand), "final_score": cand.get("match_score")}
+                s, b = build_interview_invite(invite_cand, job_title=active_job_title)
+                ok, msg = send_interview_invite_email(cand["email"], s, b)
+                if ok:
+                    sent_count += 1
+                else:
+                    invite_errors.append(f"{display_name(cand)}: {msg}")
+            if sent_count:
+                st.success(f"Sent {sent_count} interview invitation(s)!")
+            for err in invite_errors[:3]:
+                st.warning(err)
 
     summary = st.columns(4)
     scores = [float(item["match_score"]) for item in results]
@@ -1080,7 +1200,7 @@ def render_screening():
             }
             picked = st.selectbox("Inspect candidate", list(options.keys()),
                                   key="screen_detail")
-            render_candidate_detail(options[picked])
+            render_candidate_detail({**options[picked], "job_title": active_job_title})
 
         with compare_col:
             st.markdown('<div class="section-title">Compare candidates</div>'
@@ -1345,7 +1465,9 @@ def render_rankings():
     }
     picked = st.selectbox("Inspect candidate", list(options.keys()),
                           key="ranking_detail")
-    render_candidate_detail(options[picked], allow_shortlist=True)
+    render_candidate_detail(
+        {**options[picked], "job_title": job.get("title") or ""}, allow_shortlist=True
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1513,111 +1635,131 @@ def render_compare():
                 st.dataframe(matrix, hide_index=True, width="stretch", height=330)
 
 
-# # --------------------------------------------------------------------------
-# # Screening history
-# # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# HR Question Studio (Paste JD + Generate Questions & Chat)
+# --------------------------------------------------------------------------
 
-# def rerun_screening(job_id):
-#     """Re-score the stored resumes of a job and record a new batch."""
-#     job = repo.get_job(job_id)
-#     if not job:
-#         st.error("That job profile no longer exists.")
-#         return
+def render_hr_question_studio():
+    page_head(
+        "HR question studio",
+        "Paste any job description to auto-generate tailored interview questions "
+        "and chat with the HR Copilot to customize your interview guide.",
+        "INTERVIEW ASSISTANT",
+    )
 
-#     files = []
-#     for row in repo.resume_files_for_job(job_id):
-#         name = row.get("resume_path") or row.get("resume_filename") or ""
-#         if not name:
-#             continue
-#         path = Path(name)
-#         if not path.is_absolute():
-#             path = UPLOAD_FOLDER / path.name
-#         if path.exists() and path.suffix.lower() in ALLOWED_EXTENSIONS:
-#             files.append(path)
+    jobs = repo.list_jobs() if db_ready else []
 
-#     if not files:
-#         st.warning(
-#             "The original resume files for this run are no longer in the uploads "
-#             "folder. Upload them again from Screen Resumes."
-#         )
-#         return
+    left_col, right_col = st.columns([1.15, 1])
 
-#     profile = JobProfile.from_row(job)
-#     with st.spinner(f"Re-screening {len(files)} resume(s)…"):
-#         results, errors = screen_resumes(
-#             files, profile, shortlist_threshold=threshold
-#         )
-#         saved = 0
-#         for result in results:
-#             if repo.save_screening_result(job_id, result):
-#                 saved += 1
-#         if saved:
-#             repo.record_screening_batch(job_id, results)
+    with left_col:
+        with st.container(border=True):
+            st.markdown("#### 1. Paste Job Description")
+            if jobs:
+                job_choices = {"-- Paste custom JD below --": None}
+                for j in jobs:
+                    job_choices[f"{j['title']} · {j['company'] or 'No company'}"] = j
+                picked_job_label = st.selectbox(
+                    "Or load from saved jobs",
+                    list(job_choices.keys()),
+                    key="hq_saved_job",
+                )
+                if job_choices[picked_job_label] and st.button("Load JD text", key="hq_load_btn"):
+                    st.session_state["hq_jd_input"] = job_choices[picked_job_label]["description"]
+                    st.rerun()
 
-#     st.session_state.results = results
-#     st.session_state.screened_job_id = job_id
+            jd_input = st.text_area(
+                "Job Description",
+                height=220,
+                key="hq_jd_input",
+                placeholder="Paste the full job description here (role, responsibilities, required skills)...",
+                label_visibility="collapsed",
+            )
 
-#     if errors:
-#         st.warning(f"{len(errors)} file(s) could not be re-screened.")
-#     st.toast(f"Re-screen finished · {len(results)} candidate(s) rescored")
-#     st.rerun()
+            opt_cols = st.columns(3)
+            with opt_cols[0]:
+                round_type = st.selectbox(
+                    "Interview Round",
+                    ["All Rounds", "Technical", "Behavioral & HR"],
+                    key="hq_round",
+                )
+            with opt_cols[1]:
+                difficulty = st.selectbox(
+                    "Seniority Level",
+                    ["Junior / Fresher", "Mid-Level", "Senior"],
+                    index=1,
+                    key="hq_level",
+                )
+            with opt_cols[2]:
+                num_q = st.slider("Questions", 3, 10, 5, key="hq_count")
 
+            if st.button(
+                "✨ Generate Interview Questions",
+                type="primary",
+                disabled=not jd_input.strip(),
+                width="stretch",
+            ):
+                with st.spinner("Analyzing JD & crafting interview questions..."):
+                    output = generate_jd_questions(
+                        jd_input.strip(),
+                        round_type=round_type,
+                        difficulty=difficulty,
+                        count=num_q,
+                    )
+                    st.session_state["hq_generated"] = output
+                    st.session_state["hq_chat"] = []
 
-# def render_history():
-#     page_head(
-#         "Screening history",
-#         "Every screening run with its score summary — open the ranking or "
-#         "re-run it.",
-#         "AUDIT TRAIL",
-#     )
+        if "hq_generated" in st.session_state and st.session_state["hq_generated"]:
+            gen = st.session_state["hq_generated"]
+            parsed = gen.get("parsed") or {}
+            with st.container(border=True):
+                if parsed.get("required_skills"):
+                    st.caption("Detected key skills from JD:")
+                    html(pills(parsed["required_skills"][:10]))
+                    st.write("")
+                st.markdown(gen["markdown"])
+                st.download_button(
+                    "⬇️ Download Interview Guide (.md)",
+                    data=gen["markdown"].encode("utf-8"),
+                    file_name="talentiq_interview_guide.md",
+                    mime="text/markdown",
+                )
 
-#     batches = repo.list_screening_batches(60) if db_ready else []
-#     if not batches:
-#         with st.container(border=True):
-#             empty_state("🗂️", "No screening runs yet",
-#                         "Screen resumes once and every run will be listed here "
-#                         "with its score summary.")
-#             if st.button("Screen resumes", type="primary"):
-#                 goto("Screen Resumes")
-#         return
+    with right_col:
+        with st.container(border=True):
+            st.markdown("#### 2. 💬 HR Copilot Chat")
+            st.caption("Ask follow-up prompts to refine questions, add coding tasks, or build a scoring rubric.")
 
-#     jobs = {job["job_id"]: job for job in repo.list_jobs()}
+            st.session_state.setdefault("hq_chat", [])
 
-#     for batch in batches:
-#         job = jobs.get(batch["job_id"])
-#         with st.container(border=True):
-#             info_col, stats_col, action_col = st.columns(
-#                 [2.1, 2.3, 1.3], vertical_alignment="center"
-#             )
-#             with info_col:
-#                 html(
-#                     f'<div class="section-title">{esc(batch["title"])}</div>'
-#                     f'<div class="section-sub">{esc(batch["company"] or "No company")}'
-#                     f' · {esc(batch["created_at"])}</div>'
-#                 )
-#             with stats_col:
-#                 html(
-#                     '<div class="topbar-head">'
-#                     + pills([
-#                         f'{batch["file_count"]} candidate'
-#                         f'{"" if batch["file_count"] == 1 else "s"}',
-#                         f'Avg {batch["avg_score"]:.0f}%',
-#                         f'Top {batch["top_score"]:.0f}%',
-#                         f'{batch["shortlisted"]} shortlisted',
-#                     ])
-#                     + "</div>"
-#                 )
-#             with action_col:
-#                 if st.button("Open rankings", key=f"hist_open_{batch['batch_id']}",
-#                              width="stretch"):
-#                     if job:
-#                         st.session_state["ranking_job"] = (
-#                             f"{job['title']} · {job['company'] or 'No company'}"
-#                         )
-#                     goto("Candidate Rankings")
-#                 if st.button("Re-run screening", key=f"hist_rerun_{batch['batch_id']}",
-#                              width="stretch"):
-#                     rerun_screening(batch["job_id"])
+            if not jd_input.strip():
+                st.info("Paste a job description on the left to start chatting with the HR Copilot.")
+            else:
+                q_btns = st.columns(2)
+                starter = None
+                with q_btns[0]:
+                    if st.button("🧠 Add 3 Behavioral Qs", width="stretch", key="hq_b1"):
+                        starter = "Give me 3 behavioral questions with STAR evaluation criteria."
+                with q_btns[1]:
+                    if st.button("💻 Add Practical Task", width="stretch", key="hq_b2"):
+                        starter = "Create 1 practical take-home or live coding task for this JD."
+
+                for msg in st.session_state["hq_chat"]:
+                    with st.chat_message(msg["role"]):
+                        st.markdown(msg["content"])
+
+                user_prompt = st.chat_input("Ask HR Copilot (e.g., 'Focus more on FastAPI & SQL')...")
+                active = starter or user_prompt
+
+                if active:
+                    st.session_state["hq_chat"].append({"role": "user", "content": active})
+                    with st.spinner("Thinking..."):
+                        reply = chat_jd_copilot(
+                            jd_input.strip(),
+                            active,
+                            chat_history=st.session_state["hq_chat"][:-1],
+                        )
+                    st.session_state["hq_chat"].append({"role": "assistant", "content": reply})
+                    st.rerun()
 
 
 # --------------------------------------------------------------------------
@@ -1639,6 +1781,8 @@ elif page == "Compare Candidates":
     render_compare()
 elif page == "Talent Search":
     render_talent_search()
+elif page == "HR Question Studio":
+    render_hr_question_studio()
 
 html(
     '<div class="footer">TalentIQ · AI resume screening & candidate ranking · '
