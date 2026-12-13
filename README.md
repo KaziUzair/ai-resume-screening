@@ -1,117 +1,56 @@
-# TalentIQ — AI-Based Resume Screening & Candidate Ranking
+# 🎯 TalentIQ — AI-Based Resume Screening & Candidate Ranking System
 
-Screens PDF/DOCX resumes with NLP, matches them against job descriptions and
-ranks/shortlists candidates. Ships with a Streamlit dashboard and a Flask REST API
-over the same Python modules and MySQL database.
+TalentIQ is an end-to-end AI recruitment and candidate ranking platform built with **Python**, **Streamlit**, **scikit-learn**, **spaCy**, and **MySQL**. It automates resume parsing, multi-factor job matching, candidate shortlisting, tailored interview question generation, and automated interview invitation emails.
 
-Dashboard highlights:
+---
 
-- Job-based screening with explainable scores (skills, keywords, TF-IDF, experience, education)
-- Candidate cards or ranked table, profile dialogs and side-by-side comparison
-- Resume match explainer that highlights matched skills in the original text
-- Rule-based fit insights (coverage, skill gaps, experience and degree checks)
-- Talent search across the stored candidate pool using TF-IDF + skill overlap
-- Side-by-side comparison of 2–4 candidates (scores, radar, requirement matrix)
-- Screening history with per-run score summaries and one-click re-runs
-- Bulk intake: a ZIP of resumes or a CSV of candidates (name, email, skills,
-  experience, education, summary)
-- Styled Excel shortlist report (summary, shortlist and skill-gap sheets)
-- Job-description autofill that detects title, company, skills, experience and education
-- MySQL persistence, CSV exports and automatic shortlisting
+## ✨ Key Features
 
-## Requirements
+### 1. Intelligent Resume Screening & Ranking
+- **Multi-Format Intake:** Upload individual `.pdf` or `.docx` resumes, bulk `.zip` archives, or structured `.csv` candidate sheets.
+- **NLP & Skill Taxonomy Extraction:** Detects technical and soft skills using alias normalization, highlights matched skills directly inside resume text, and extracts experience years, education, and contact metadata.
+- **Weighted Multi-Component Scoring:** Evaluates candidates across skill match, keyword overlap, TF-IDF semantic similarity, experience fit, and education fit, with an optional ML role category classifier.
+- **Interactive Analytics & Comparison:** Visualizes score distributions, top skill gaps, radar comparisons across up to 4 candidates, and natural-language **Talent Search**.
 
-- Python 3.10+
-- MySQL 8 running locally
-- `.env` with `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`
-  (optional: `SHORTLIST_THRESHOLD`, `API_HOST`, `API_PORT`)
+### 2. Automated Interview Prep & HR Question Studio
+- **Candidate-Specific Interview Prep:** Automatically generates tailored technical, behavioral, and project-based interview questions from each candidate's skill gaps and resume highlights.
+- **HR Question Studio (`💬 HR Question Studio`):** Paste any Job Description (or load a saved role) to generate structured interview guides by round type and seniority level, download guides as `.md`, and refine rubrics using the built-in **HR Copilot Chat** (supports local Ollama LLMs with an offline rule-based fallback).
 
-## Setup
+### 3. Automated >60% Interview Invitations & Reporting
+- **Threshold-Triggered Invitations:** Automatically surfaces a personalized interview invitation composer for candidates scoring **above 60%**, supporting both **1-click individual sends** and **bulk auto-invites** via Gmail SMTP (with a browser `mailto:` fallback).
+- **Multi-Tab Excel & CSV Exports:** Export ranked shortlists to `.csv` or formatted `.xlsx` workbooks featuring a dedicated **Interview Questions** worksheet.
 
-```bash
-python -m venv .venv
-# Windows
-.venv/Scripts/activate
-# macOS / Linux
-source .venv/bin/activate
+---
 
-pip install -r requirements.txt
-```
+## 🛠️ Tech Stack
 
-The database and tables are created automatically on first run.
-The trained classifier is `models/talentiq_resume_classifier.pkl`.
+- **Frontend & Dashboard:** Streamlit, Plotly, Custom CSS
+- **NLP & Machine Learning:** Python, scikit-learn (TF-IDF & Cosine Similarity), spaCy, Pandas, NumPy
+- **Database:** MySQL (`talentiq_db`)
+- **Reporting & Automation:** OpenPyXL (`.xlsx`), `smtplib` / `EmailMessage` (Gmail SMTP), `python-dotenv`
 
-## Run the Streamlit dashboard
+---
 
-```bash
-# Windows
-.venv/Scripts/python.exe -m streamlit run app.py
-# macOS / Linux
-python -m streamlit run app.py
-```
+## 📁 Project Structure
 
-Opens on <http://localhost:8501>.
-
-## Run the Flask API
-
-```bash
-# Windows
-.venv/Scripts/python.exe -m api.app
-# macOS / Linux
-python -m api.app
-```
-
-Listens on <http://127.0.0.1:5000>. Override with `API_HOST` / `API_PORT`
-(or `flask --app api.app run --port 5000`).
-
-## API endpoints
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/health` | Service + MySQL status |
-| GET | `/api/jobs` | List job profiles |
-| POST | `/api/jobs` | Create a job profile |
-| GET | `/api/jobs/<job_id>` | One job profile |
-| DELETE | `/api/jobs/<job_id>` | Delete a job (and its screenings) |
-| POST | `/api/screen` | Upload resumes and screen them |
-| GET | `/api/jobs/<job_id>/rankings` | Ranked candidates for a job |
-| GET | `/api/rankings` | All rankings (`?job_id=`) |
-| PATCH | `/api/screenings/<id>/shortlist` | Shortlist / unshortlist |
-| GET | `/api/candidates/<candidate_id>` | Full candidate record |
-| GET | `/api/search?q=` | Free-text search across the candidate pool |
-
-Rankings support `?min_score=50&shortlisted=true`.
-
-### Examples
-
-```bash
-curl http://127.0.0.1:5000/api/health
-
-curl -X POST http://127.0.0.1:5000/api/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"title":"AI/ML Engineer","company":"Acme","description":"Python, machine learning, NLP, SQL","required_skills":["Python","Machine Learning","NLP","SQL"],"min_experience":1,"education":"Bachelor"}' 
-
-curl -X POST http://127.0.0.1:5000/api/screen \
-  -F "job_id=<job_id>" -F "threshold=60" -F "files=@uploads/resume.pdf"
-
-curl "http://127.0.0.1:5000/api/jobs/<job_id>/rankings?min_score=60"
-
-curl -X PATCH http://127.0.0.1:5000/api/screenings/1/shortlist \
-  -H "Content-Type: application/json" -d '{"shortlisted": true}'
-
-curl "http://127.0.0.1:5000/api/search?q=python%20nlp&limit=10"
-```
-
-## Project layout
-
-```
-app.py                  Streamlit dashboard
-api/app.py              Flask REST API
-config.py               Environment + scoring configuration
-modules/                Parser, skill NLP, matcher, screening, classifier
-database/               MySQL repository + schema
-models/                 Trained classifier (.pkl)
-reports/                Model evaluation output
-data/                   Resume/job datasets
-assets/                 Stylesheet + UI screenshots
-```
+```text
+TalentIQ/
+├── app.py                     # Main Streamlit application & multi-page router
+├── config.py                  # Thresholds, weights, and environment configuration
+├── database/
+│   └── repository.py          # MySQL schema initialization & CRUD queries
+├── modules/
+│   ├── bulk_intake.py         # ZIP archive & CSV candidate batch ingestion
+│   ├── email_invite.py        # >60% interview invitation builder & Gmail SMTP sender
+│   ├── interview_prep.py      # Candidate & JD interview question generator + HR Copilot
+│   ├── jd_parser.py           # Job description parser (title, skills, experience, degree)
+│   ├── job_matcher.py         # Weighted multi-factor candidate scoring engine
+│   ├── report.py              # Multi-tab Excel (.xlsx) shortlist & interview report builder
+│   ├── screening.py           # Batch screening & ranking pipeline
+│   ├── skills.py              # Curated skill taxonomy, alias matching & span highlighter
+│   └── talent_search.py       # Natural-language candidate pool search
+├── assets/
+│   └── style.css              # Custom dark-theme UI styling
+├── .env.example               # Environment variable template
+├── requirements.txt           # Python dependencies
+└── README.md
