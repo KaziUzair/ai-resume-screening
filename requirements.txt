@@ -1,0 +1,13 @@
+streamlit
+pandas
+numpy
+scikit-learn
+spacy
+mysql-connector-python
+python-dotenv
+pypdf
+python-docx
+plotly
+joblib
+flask
+openpyxl
